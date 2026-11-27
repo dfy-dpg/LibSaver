@@ -983,3 +983,148 @@ test('the HTML book is whole offline: libraries inlined from the extension, icon
   assert.equal((html.match(/<svg class="icon"/g) || []).length, 10);
   assert.ok(!(await book(false)).includes('JSZip v3.10.1')); // без картинок архиватор не нужен
 });
+
+test('fetchWithRetry triggers onRateLimitError on 429/503, and startDownload forwards handleRateLimitError', async () => {
+  let limitHits = 0;
+  const context = vm.createContext({
+    console: { log() {} },
+    fetch: async () => ({ ok: false, status: 503, statusText: 'Busy' }),
+    setTimeout: fn => fn()
+  });
+  vm.runInContext(source('src/formatters/base.js') + '\nthis.Formatter = BaseFormatter;', context);
+  const f = new context.Formatter({ onRateLimitError: () => limitHits++ });
+  await assert.rejects(f.fetchWithRetry('https://example.invalid', {}, 1));
+  assert.equal(limitHits, 2);
+  assert.match(source('src/core/download.js'), /onRateLimitError:\s*typeof handleRateLimitError/);
+});
+
+test('fetchChapterData uses open RanobeLIB tab with JWT when present and falls back when closed (except 401/403)', async () => {
+  const execCalls = [];
+  const waitCalls = [];
+  let liveTab = 10;
+  const ctx = vm.createContext({
+    URL, TextEncoder, TextDecoder, console,
+    findSiteTab: async () => liveTab,
+    execPageCall: async (tabId, name, args) => {
+      execCalls.push([tabId, name, args[0]]);
+      return { ok: true, status: 200, statusText: 'OK', bodyText: JSON.stringify({ data: { content: '<p>FromTab</p>', attachments: [] } }) };
+    },
+    pageCall: async (siteKey, name, args) => {
+      waitCalls.push([siteKey, name, args[0]]);
+      return { ok: true, status: 200, statusText: 'OK', bodyText: JSON.stringify({ data: { content: '<p>FromWait</p>', attachments: [] } }) };
+    },
+    fetch: async () => ({ ok: false, status: 403, statusText: 'Forbidden' }),
+    setTimeout: fn => fn()
+  });
+  vm.runInContext(source('src/formatters/base.js') + '\nthis.Formatter = BaseFormatter;', ctx);
+  const formatter = new ctx.Formatter({ slug: 's', siteKey: 'ranobelib', tabId: 10, sourceUrl: 'https://novelslib.me/ru/book/s' });
+  const r1 = await formatter.fetchChapterData({ id: 1, volume: '1', number: '1', branches: [] });
+  assert.equal(r1.chapterContent, '<p>FromTab</p>');
+  assert.equal(execCalls[0][1], 'ranobeChapter');
+
+  // При закрытой вкладке и 403 от прямого fetch вызывается pageCall (waiting-tab)
+  liveTab = null;
+  const r2 = await formatter.fetchChapterData({ id: 2, volume: '1', number: '2', branches: [] });
+  assert.equal(r2.chapterContent, '<p>FromWait</p>');
+  assert.equal(waitCalls[0][1], 'ranobeChapter');
+});
+
+test('resolveAttachmentUrl honors mirror sourceUrl, and applyImageQuality revokes blob URL on error', async () => {
+  const revoked = [];
+  const ctx = vm.createContext({
+    URL: class extends URL {
+      static createObjectURL() { return 'blob:leak-test'; }
+      static revokeObjectURL(u) { revoked.push(u); }
+    },
+    Image: class {
+      set src(v) { this.onerror(new Error('bad image')); }
+    }
+  });
+  vm.runInContext(source('src/formatters/base.js') + '\nthis.Formatter = BaseFormatter;', ctx);
+  const f = new ctx.Formatter({ sourceUrl: 'https://novelslib.me/ru/book/x' });
+  assert.equal(f.buildAttachmentMap([{ id: 'u1', url: '/uploads/ranobe/x/1.jpg' }]).u1.url, 'https://novelslib.me/uploads/ranobe/x/1.jpg');
+  await assert.rejects(f.applyImageQuality(new Blob(['x']), 'HD'));
+  assert.deepEqual(revoked, ['blob:leak-test']);
+});
+
+test('FB2 and TXT support onChapterError retry/skip, sanitize scripts, and TXT preserves literal &amp;', async () => {
+  let attempts = 0;
+  const dom = fakeChapterDom({ scripts: [fakeElement('SCRIPT')] });
+  const textDom = {
+    doc: {
+      body: {
+        textContent: 'A &amp; B &lt;tag&gt;',
+        querySelectorAll: s => s.includes('script') ? dom.doc.body.querySelectorAll(s) : []
+      },
+      querySelectorAll: s => s.includes('script') ? dom.doc.body.querySelectorAll(s) : []
+    },
+    DOMParser: class { parseFromString() { return textDom.doc; } }
+  };
+  const ctx = vm.createContext({
+    console, Blob, JSZip: class {}, DOMParser: textDom.DOMParser, Node: { TEXT_NODE: 3, ELEMENT_NODE: 1 },
+    window: {}, document: { createElement: () => ({ innerHTML: '', querySelectorAll: () => [] }) }
+  });
+  vm.runInContext(source('src/formatters/base.js') + source('src/formatters/txt.js') + '\nthis.Txt = TxtFormatter;', ctx);
+  const txt = new ctx.Txt({
+    textOnly: true, quality: 'NONE',
+    onChapterError: async () => ({ shouldRetry: attempts++ === 0 })
+  });
+  txt.fetchChapterData = async () => {
+    if (attempts === 0) throw new Error('temp');
+    return { chapterContent: { content: '<p>A &amp; B</p><script>x()</script>' }, attachments: [] };
+  };
+  const out = await txt.format([{ id: 1, volume: '1', number: '1', displayTitle: 'Г1' }], { titleRu: 'T' });
+  assert.equal(attempts, 1);
+  assert.ok(out.blob instanceof Blob);
+  const plain = await txt.htmlToText('<p>A &amp; B</p>');
+  assert.equal(plain, 'A &amp; B &lt;tag&gt;');
+  assert.match(source('src/formatters/fb2.js'), /fetchChapterWithRetryPrompt/);
+  assert.match(source('src/formatters/fb2.js'), /sanitizeChapterDom/);
+});
+
+test('EPUB manga with quality NONE builds valid chapter XHTML, and CBZ keeps volume progress counter', async () => {
+  const JSZip = require(path.join(root, 'src/libs/jszip.min.js'));
+  const ctx = vm.createContext({ JSZip, Blob, crypto, console, window: {} });
+  vm.runInContext(source('src/formatters/base.js') + source('src/formatters/epub.js') + '\nthis.Epub = EpubFormatter;', ctx);
+  const epub = new ctx.Epub({ siteType: 'manga', quality: 'NONE', coverQuality: 'NONE', disableToc: true });
+  const out = await epub.format([{ id: 1, volume: '1', number: '1', displayTitle: 'Г1' }], { titleRu: 'Манга' });
+  assert.ok(out.blob instanceof Blob);
+  assert.match(await epub.zip.files['OEBPS/chapter_1.xhtml'].async('string'), /\[Картинки пропущены\]/);
+  assert.match(source('src/formatters/cbz.js'), /\[\$\{globalProcessedCount \+ processedChapters \+ 1\}\/\$\{totalChaptersCount\}\]/);
+});
+
+test('PDF wraps unspaced words inside maxWidth and protects drawTextRuns from unencodable emoji', () => {
+  const fakeFont = chars => ({
+    chars,
+    getCharacterSet: () => [...chars].map(c => c.codePointAt(0)),
+    widthOfTextAtSize: (t, s) => {
+      for (const ch of t) if (!chars.includes(ch)) throw new Error('WinAnsi cannot encode ' + ch);
+      return [...t].length * s;
+    }
+  });
+  const ctx = vm.createContext({ BaseFormatter: class { constructor(o) { this.options = o; } }, console });
+  vm.runInContext(source('src/formatters/pdf.js') + '\nthis.Pdf = PdfFormatter;', ctx);
+  const pdf = new ctx.Pdf({});
+  pdf.fallbackFonts = [];
+  pdf.fontChars = new Map();
+  const font = fakeFont('abc? ');
+  const lines = pdf.wrapText('abcabcabc', 4, 1, font);
+  assert.deepEqual(Array.from(lines), ['abc', 'abc', 'abc']);
+  const drawn = [];
+  pdf.drawTextRuns({ drawText: (t, o) => drawn.push([t, o.x]) }, 'ab\u{1F600}', { x: 0, size: 1, font });
+  assert.deepEqual(drawn, [['ab?', 0]]);
+});
+
+test('HTML formatter supports modal cover loading, onChapterError and onImageError', async () => {
+  const ctx = vm.createContext({
+    JSZip: require(path.join(root, 'src/libs/jszip.min.js')), Blob, URL, console, window: {}
+  });
+  vm.runInContext(source('src/formatters/base.js') + source('src/formatters/html.js') + '\nthis.Html = HtmlFormatter;', ctx);
+  const js = new ctx.Html({}).generateJavaScript([], '', {}, 'ranobe');
+  assert.match(js, /function loadImagesIn\(/);
+  assert.match(js, /function openCoversModal\(\)[\s\S]*loadImagesIn\(modal\)/);
+  assert.match(js, /function openInfoModal\(\)[\s\S]*loadImagesIn\(modal\)/);
+  const src = source('src/formatters/html.js');
+  assert.match(src, /fetchChapterWithRetryPrompt/);
+  assert.match(src, /onImageError/);
+});

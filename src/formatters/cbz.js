@@ -140,127 +140,12 @@ class CbzFormatter extends BaseFormatter {
       }
 
       // Определяем branch_id для текущей главы
-      let branchId = null;
-      let selectedTranslatorName = 'Неизвестный';
+      const { branchId, chapterId, selectedTranslatorName } = this.resolveChapterBranch(chapter);
 
-      // Функция для получения имени переводчика из chapter.branches по branch_id
-      const getTranslatorNameFromBranches = (targetBranchId) => {
-        if (!chapter.branches || !Array.isArray(chapter.branches)) {
-          return 'Неизвестный';
-        }
-        const normalizedTargetId = targetBranchId === null ? 'null' : String(targetBranchId);
-        const branch = chapter.branches.find(b => {
-          const branchBranchId = b.branch_id === null ? 'null' : String(b.branch_id);
-          return branchBranchId === normalizedTargetId;
-        });
-        if (branch && branch.teams && branch.teams.length > 0) {
-          return branch.teams[0].name || 'Неизвестный';
-        }
-        return 'Неизвестный';
-      };
+      addLog(`[${globalProcessedCount + processedChapters + 1}/${totalChaptersCount}] Загрузка: ${chapter.displayTitle}...`);
 
-      if (chapterBranchOverrides[chapter.id]) {
-        // Индивидуальный override для этой главы
-        const translatorKey = chapterBranchOverrides[chapter.id];
-        branchId = translatorKey.split('_')[0];
-        selectedTranslatorName = getTranslatorNameFromBranches(branchId);
-      } else if (translatorPriority.length > 0 && chapter.branches && Array.isArray(chapter.branches)) {
-        // Используем глобальный приоритет
-        for (const translatorKey of translatorPriority) {
-          const priorityBranchId = translatorKey.split('_')[0];
-          const hasBranch = chapter.branches.some(branch => {
-            const branchBranchId = branch.branch_id === null ? 'null' : String(branch.branch_id);
-            return branchBranchId === priorityBranchId;
-          });
-          if (hasBranch) {
-            branchId = priorityBranchId;
-            selectedTranslatorName = getTranslatorNameFromBranches(branchId);
-            break;
-          }
-        }
-      } else if (chapter.branches && chapter.branches.length > 0) {
-        // Если нет выбора, используем первый доступный branch
-        branchId = chapter.branches[0].branch_id;
-        selectedTranslatorName = getTranslatorNameFromBranches(branchId);
-      }
-
-      // Определяем правильный chapter_id для выбранного branch_id
-      let chapterId = chapter.id;
-      if (branchId && chapter.branches && Array.isArray(chapter.branches)) {
-        const branchChapter = chapter.branches.find(b => String(b.branch_id) === String(branchId));
-        if (branchChapter) {
-          chapterId = branchChapter.id;
-        }
-      }
-
-      addLog(`[${processedChapters + 1}/${totalChaptersCount}] Загрузка: ${chapter.displayTitle}...`);
-
-      const volumeNum = chapter.volume || '1';
-      const number = chapter.number || '0';
-
-      let pagesResult;
-      let shouldRetry = false;
-
-      // Цикл для повторных попыток
-      do {
-        shouldRetry = false;
-        try {
-          pagesResult = await this.loadMangaChapterPages(tabId, chapterId, volumeNum, number, slug, imageServer, branchId, selectedTranslatorName);
-
-          // Логируем переводчик если включен debugMode
-          if (pagesResult.success && pagesResult.translatorInfo && this.options.debug && this.options.onTranslatorSelected) {
-            const tempChapter = { volume: volumeNum, number: number };
-            this.options.onTranslatorSelected(
-              tempChapter,
-              selectedTranslatorName,
-              branchId,
-              pagesResult.translatorInfo.downloadedTranslatorName,
-              pagesResult.translatorInfo.downloadedBranchId
-            );
-          }
-        } catch (error) {
-          addLog(`  Ошибка при загрузке страниц главы: ${error.message}`, true);
-
-          // Сохраняем информацию об ошибке для retry/skip
-          if (this.options.onChapterError) {
-            const errorResult = await this.options.onChapterError(chapter, error, processedChapters);
-            if (errorResult && errorResult.shouldRetry) {
-              addLog(`  Повторная попытка загрузки главы...`);
-              shouldRetry = true;
-              continue;
-            } else {
-              // Если пользователь выбрал skip - продолжаем к следующей главе
-              break;
-            }
-          } else {
-            // Если нет обработчика ошибок - пропускаем главу как раньше
-            break;
-          }
-        }
-
-        if (!pagesResult || !pagesResult.success) {
-          addLog(`  Ошибка загрузки страниц: ${pagesResult?.error || 'Unknown error'}`, true);
-
-          // Сохраняем информацию об ошибке для retry/skip
-          if (this.options.onChapterError) {
-            const errorResult = await this.options.onChapterError(chapter, new Error(pagesResult?.error || 'Unknown error'), processedChapters);
-            if (errorResult && errorResult.shouldRetry) {
-              addLog(`  Повторная попытка загрузки главы...`);
-              shouldRetry = true;
-              continue;
-            } else {
-              // Если пользователь выбрал skip - продолжаем к следующей главе
-              break;
-            }
-          } else {
-            // Если нет обработчика ошибок - пропускаем главу как раньше
-            break;
-          }
-        }
-      } while (shouldRetry);
-
-      // Если после retry всё равно не удалось загрузить - пропускаем главу
-      if (!pagesResult || !pagesResult.success) {
+      const pagesResult = await this.loadMangaChapterPagesWithPrompt(tabId, chapterId, chapter, slug, imageServer, branchId, selectedTranslatorName, globalProcessedCount + processedChapters);
+      if (!pagesResult) {
         continue;
       }
 
@@ -289,6 +174,10 @@ class CbzFormatter extends BaseFormatter {
       // Проверяем, отключено ли скачивание картинок
       const imageQuality = this.options.quality || 'ORIGINAL';
       if (imageQuality === 'NONE') {
+        processedChapters++;
+        if (window.incrementTotalChapters) {
+          window.incrementTotalChapters();
+        }
         continue; // Пропускаем скачивание страниц для этой главы
       }
 

@@ -136,7 +136,7 @@ test('every former executeScript func now lives in PAGE_CALLS and api/base use p
   assert.doesNotMatch(source('src/core/api.js') + source('src/formatters/base.js'), /chrome\.scripting\.executeScript/);
   const ctx = vm.createContext({});
   vm.runInContext(source('src/core/page-calls.js'), ctx);
-  assert.deepEqual(Object.keys(vm.runInContext('PAGE_CALLS', ctx)).sort(), ['animeApi', 'chapters', 'covers', 'mangaChapterPages', 'metadata', 'metadataExtra']);
+  assert.deepEqual(Object.keys(vm.runInContext('PAGE_CALLS', ctx)).sort(), ['animeApi', 'chapters', 'covers', 'mangaChapterPages', 'metadata', 'metadataExtra', 'ranobeChapter']);
 });
 
 test('the site config injected into the tab is the same as getSiteConfig in page-call.js', () => {
@@ -603,7 +603,7 @@ test('saveFile is refused to a page context with a tab (content script) and serv
 test('scripts of the engine page use neither storage, tabs, downloads nor the window DOM', () => {
   const scripts = [...source('src/engine/engine.html').matchAll(/<script src="\.\.\/([^"]+)"/g)].map(match => match[1]);
   assert.deepEqual(scripts, ['libs/jszip.min.js', 'core/page-calls.js', 'utils/page-call.js', 'core/api.js', 'utils/protection.js', 'utils/header.js', 'core/statistics.js',
-    'formatters/base.js', 'formatters/epub.js', 'formatters/txt.js', 'formatters/pdf.js', 'formatters/html.js', 'formatters/fb2.js', 'formatters/cbz.js', 'formatters/index.js', 'core/download.js', 'engine/queue.js', 'engine/anime.js', 'engine/engine.js']);
+    'formatters/base.js', 'formatters/epub.js', 'formatters/txt.js', 'formatters/pdf.js', 'formatters/html.js', 'formatters/fb2.js', 'formatters/cbz.js', 'formatters/index.js', 'core/download.js', 'engine/queue-store.js', 'engine/queue.js', 'engine/anime.js', 'engine/engine.js']);
   // code only: template literals (html.js builds the reader page's script in one) and line comments are text
   const code = file => source('src/' + file).replace(/`(?:\\[\s\S]|[^`\\])*`/g, '``').replace(/^\s*\/\/.*$/gm, '');
   for (const file of scripts.filter(file => file !== 'utils/page-call.js' && file !== 'engine/engine.js')) {
@@ -3740,4 +3740,163 @@ test('settings tab mode stretches panels to the column even on a window from 100
   const css = source('src/css/settings.css');
   assert.match(css, /@media \(min-width: 1000px\) \{\s*\.container \{[^}]*align-items: start/);
   assert.match(css, /body\.tab-mode \.container \{[^}]*align-items: stretch/);
+});
+
+test('PAGE_CALLS.ranobeChapter carries JWT/Site-Id and rejects non-API URLs', async () => {
+  const jwt = 'eyJa.eyJb.c';
+  const requests = [];
+  const storage = items => ({ getItem: key => items[key] ?? null, key: i => Object.keys(items)[i], get length() { return Object.keys(items).length; } });
+  const ctx = vm.createContext({
+    URL, console, setTimeout,
+    window: { location: { href: 'https://novelslib.me/ru/book/123--title' } },
+    navigator: { userAgent: 'UA' },
+    localStorage: storage({ auth_token: jwt }),
+    sessionStorage: storage({}),
+    fetch: async (url, { headers }) => {
+      requests.push({ url, headers });
+      return { ok: true, status: 200, statusText: 'OK', text: async () => '{"data":{"content":"ok"}}' };
+    }
+  });
+  vm.runInContext(source('src/core/page-helpers.js') + source('src/core/page-calls.js'), ctx);
+  const bad = await vm.runInContext("PAGE_CALLS.ranobeChapter('https://evil.example/api/x')", ctx);
+  assert.equal(bad.ok, false);
+  const ok = await vm.runInContext("PAGE_CALLS.ranobeChapter('https://api.cdnlibs.org/api/manga/123/chapter?volume=1&number=1')", ctx);
+  assert.equal(ok.ok, true);
+  assert.equal(requests[0].headers.Authorization, `Bearer ${jwt}`);
+  assert.equal(requests[0].headers['Site-Id'], '3');
+  assert.equal(requests[0].headers['Content-Type'], undefined);
+});
+
+test('queue persists active items across restarts, respects restored pauses, and cleans storage when done', async () => {
+  const { runs, run } = manualRun();
+  const saved = [];
+  const q1 = createQueue({ run, onChange() {}, onPersist: entries => saved.push(entries) });
+  q1.enqueue(snap('a'));
+  q1.enqueue(snap('b'));
+  await flush();
+  q1.setStatus('a', 'paused');
+  const snapshotSaved = saved.at(-1);
+  assert.equal(snapshotSaved.length, 2);
+  assert.equal(snapshotSaved[0].paused, true);
+  assert.equal(snapshotSaved[1].paused, false);
+
+  // Рестарт движка: 'a' остаётся на паузе и держит 'b' в очереди до resumePaused()
+  const runs2 = [];
+  const run2 = (item, s) => new Promise((resolve, reject) => runs2.push({ item, snapshot: s, resolve, reject }));
+  const saved2 = [];
+  const q2 = createQueue({ run: run2, onChange() {}, onPersist: entries => saved2.push(entries) });
+  q2.restore(snapshotSaved);
+  await flush();
+  assert.deepEqual(statuses(q2), { a: 'paused', b: 'queued' });
+  assert.equal(runs2.length, 0);
+
+  assert.equal(q2.resumePaused(), true);
+  await flush();
+  assert.deepEqual(statuses(q2), { a: 'running', b: 'queued' });
+  assert.equal(runs2.length, 1);
+
+  runs2[0].resolve({ filename: 'a.cbz' });
+  await flush();
+  runs2[1].resolve({ filename: 'b.cbz' });
+  await flush();
+  assert.deepEqual(saved2.at(-1), []);
+});
+
+test('engine + queue-store + background survive restart, revoke multi-part blob URLs together, and record anime chapters', async () => {
+  const storageData = {};
+  const store = {
+    get: async key => key in storageData ? { [key]: structuredClone(storageData[key]) } : {},
+    set: async obj => Object.assign(storageData, structuredClone(obj)),
+    remove: async key => { delete storageData[key]; }
+  };
+  const bgCtx = vm.createContext({
+    console, storageData,
+    chrome: {
+      storage: { local: store },
+      downloads: { download: async () => 1 }
+    },
+    ensureEngine: async () => { bgCtx.engineEnsured = (bgCtx.engineEnsured || 0) + 1; return true; },
+    downloadedStoreKey: slug => `downloadedChapters:${slug}`,
+    mergeDownloaded: (prev, chapters) => ({ ...(prev || {}), count: ((prev && prev.count) || 0) + chapters.length })
+  });
+  vm.runInContext(
+    functionSource('src/background.js', 'loadDownloadQueue') + '\n' +
+    'const DOWNLOAD_QUEUE_KEY = "downloadQueue"; let queueWrites = Promise.resolve(); let downloadedWrites = Promise.resolve();\n' +
+    functionSource('src/background.js', 'saveDownloadQueue') + '\n' +
+    functionSource('src/background.js', 'resumeSavedQueue') + '\n' +
+    functionSource('src/background.js', 'recordDownloaded') + '\n' +
+    'const downloadNames = new Map();\n' +
+    functionSource('src/background.js', 'handleEngineMessage'),
+    bgCtx
+  );
+
+  let holdRun = null;
+  const bootEngine = (customStartDownload) => {
+    const ctx = { delays: [], urls: [], revoked: [] };
+    let onConnect, listener;
+    const chrome = {
+      runtime: {
+        onConnect: { addListener: fn => { onConnect = fn; } },
+        sendMessage: msg => new Promise(resolve => bgCtx.handleEngineMessage(msg, { id: 'ext' }, resolve))
+      }
+    };
+    Object.assign(ctx, {
+      chrome, console, structuredClone, Date, Blob,
+      URL: { createObjectURL: () => { ctx.urls.push('blob:' + ctx.urls.length); return ctx.urls.at(-1); }, revokeObjectURL: url => ctx.revoked.push(url) },
+      setTimeout: (fn, ms) => { ctx.delays.push(ms); setImmediate(fn); return ctx.delays.length; },
+      clearTimeout() {},
+      findSiteTab: async () => 1,
+      setNoTabHandler() {},
+      setDownloadListener: fn => { listener = fn; },
+      downloadControl: { pause() {}, resume() {}, retry() {}, skip() {}, setSpeedMode() {}, cancel() {} },
+      downloadAnime: async () => ({ filename: 'anime', completeChapters: [{ volume: 1, number: '1' }] }),
+      startDownload: customStartDownload
+    });
+    vm.createContext(ctx);
+    vm.runInContext(source('src/engine/queue-store.js') + source('src/engine/queue.js') + source('src/engine/engine.js'), ctx);
+    ctx.connect = () => {
+      const port = { name: 'libsaver-engine', posted: [], postMessage: m => port.posted.push(JSON.parse(JSON.stringify(m))) };
+      port.onMessage = { addListener: fn => { port.send = fn; } };
+      port.onDisconnect = { addListener() {} };
+      onConnect(port);
+      return port;
+    };
+    return ctx;
+  };
+
+  // Запускаем два тайтла (первый зависает на загрузке, второй в очереди) и проверяем сохранение в background storage
+  const eng1 = bootEngine(() => new Promise(resolve => { holdRun = resolve; }));
+  const port1 = eng1.connect();
+  port1.send({ cmd: 'enqueue', snapshot: snap('first') });
+  port1.send({ cmd: 'enqueue', snapshot: snap('second') });
+  await settle();
+  assert.equal(storageData.downloadQueue.length, 2);
+
+  // Имитируем перезапуск браузера: resumeSavedQueue будит engine, eng2 сам восстанавливает и докачивает очередь, не роняя части blob URL раньше времени
+  await bgCtx.resumeSavedQueue();
+  assert.equal(bgCtx.engineEnsured, 1);
+  const partSnaps = {
+    id: 'multi', slug: 'multi', siteKey: 'mangalib', title: 'Multi', stored: { splitChapters: 1 },
+    downloadData: { selectedFormat: 'epub', chapters: [{ id: 1, number: '1' }, { id: 2, number: '2' }], selectedChapterIds: [1, 2] }
+  };
+  storageData.downloadQueue.push({ id: 'multi', paused: false, snapshot: partSnaps });
+
+  const eng2 = bootEngine(async () => ({ blob: {}, filename: 'book.epub', completeChapters: [{ volume: 1, number: '1' }] }));
+  const port2 = eng2.connect();
+  await settle();
+  const doneStates = port2.posted.filter(m => m.type === 'state').at(-1).state.items;
+  assert.deepEqual(doneStates.map(i => [i.id, i.status]), [['first', 'done'], ['second', 'done'], ['multi', 'done']]);
+  // У 2-частного тайтла ни blob первой, ни blob второй части не отозван раньше завершения; отозваны только прежние first/second
+  assert.deepEqual(eng2.revoked, ['blob:0', 'blob:1']);
+  assert.equal(storageData.downloadQueue, undefined);
+  // Запуск следующего тайтла освобождает обе ссылки предыдущего многочастного файла
+  port2.send({ cmd: 'enqueue', snapshot: snap('third') });
+  await settle();
+  assert.deepEqual(eng2.revoked, ['blob:0', 'blob:1', 'blob:3', 'blob:2']);
+
+  // Учёт скачанных серий AnimeLIB
+  const animeSnap = { id: 'an1', slug: 'an1', siteKey: 'animelib', siteType: 'anime', title: 'Anime', downloadData: { selectedFormat: 'mp4', chapters: [{ id: 1 }] } };
+  port2.send({ cmd: 'enqueue', snapshot: animeSnap });
+  await settle();
+  assert.equal(storageData['downloadedChapters:an1'].count, 1);
 });

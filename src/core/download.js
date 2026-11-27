@@ -42,8 +42,9 @@ let pendingQueue = [];
 let isProcessingQueue = false;
 let isPaused = false;
 
-// RateLimiter - окно 20 сек для синхронизации с лимитами
-let TIME_WINDOW = 20000;  // 20 секунд
+// RateLimiter — скользящее окно; лимит пересчитываем пропорционально 60 сек, чтобы реальная скорость совпадала с maxRequestsPerMinute (60–90 запросов/мин)
+let TIME_WINDOW = 20000;  // 20 секунд (микро-окно сглаживания)
+const MINUTE_WINDOW = 60000;
 
 // Базовая скорость (меняется только адаптивной скоростью, джиттер работает от неё)
 let baseSpeed = 0;  // Дефолтное значение 0, устанавливается в calculateInitialSpeed
@@ -151,9 +152,11 @@ async function processQueue() {
 
         // RateLimiter ожидание (отключается в режиме ускорения)
         const speedModeEnabled = window.getSpeedMode ? window.getSpeedMode() : false;
-        while (!speedModeEnabled && requestsInLastMinute >= maxRequestsPerMinute) {
-            const oldestTimestamp = requestTimestamps[0];
-            const waitTime = oldestTimestamp ? Math.max(0, oldestTimestamp + TIME_WINDOW - Date.now()) : 1000;
+        const windowLimit = Math.max(1, Math.round(maxRequestsPerMinute * (TIME_WINDOW / MINUTE_WINDOW)));
+        while (!speedModeEnabled && requestTimestamps.filter(ts => Date.now() - ts < TIME_WINDOW).length >= windowLimit) {
+            const cutoff = Date.now() - TIME_WINDOW;
+            const oldestInWindow = requestTimestamps.find(ts => ts >= cutoff);
+            const waitTime = oldestInWindow ? Math.max(0, oldestInWindow + TIME_WINDOW - Date.now()) : 1000;
             if (waitTime > 5000) {
                 addLog(`Rate limit: ожидание (${Math.round(waitTime/1000)}s, ${requestsInLastMinute}/${maxRequestsPerMinute} запросов/мин)`);
             }
@@ -169,9 +172,12 @@ async function processQueue() {
         request.resolve();
 
         setTimeout(() => {
-            requestsInLastMinute -= 1;
-            requestTimestamps.shift();
-        }, TIME_WINDOW);
+            requestsInLastMinute = Math.max(0, requestsInLastMinute - 1);
+            const minuteCutoff = Date.now() - MINUTE_WINDOW;
+            while (requestTimestamps.length && requestTimestamps[0] < minuteCutoff) {
+                requestTimestamps.shift();
+            }
+        }, MINUTE_WINDOW);
     }
 
     isProcessingQueue = false;
@@ -492,6 +498,8 @@ async function startDownload(snapshot) {
             onChapterError: handleChapterError,
             // Передаем обработчик ошибок картинок (для манги)
             onImageError: handleImageError,
+            // Передаем обработчик снижения скорости при 429 / 5xx
+            onRateLimitError: typeof handleRateLimitError === 'function' ? handleRateLimitError : undefined,
             // Передаем функцию для регистрации глав старого формата
             addOldFormatChapter: window.addOldFormatChapter,
             // Передаем оригинальные метаданные из API для fallback в названиях файлов

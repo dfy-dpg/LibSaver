@@ -239,9 +239,13 @@ chrome.runtime.onInstalled.addListener(async () => {
     enableRulesetIds: ['manga_headers']
   });
   await reloadTitleTabs();
+  await resumeSavedQueue();
 });
 
-chrome.runtime.onStartup.addListener(reloadTitleTabs);
+chrome.runtime.onStartup.addListener(async () => {
+  await reloadTitleTabs();
+  await resumeSavedQueue();
+});
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === 'fetchImage') {
@@ -314,6 +318,29 @@ function recordDownloaded(slug, chapters) {
   return downloadedWrites;
 }
 
+// Активная очередь загрузок: offscreen не имеет доступа к chrome.storage, поэтому хранит снимки через фон.
+const DOWNLOAD_QUEUE_KEY = 'downloadQueue';
+let queueWrites = Promise.resolve();
+async function loadDownloadQueue() {
+  const { [DOWNLOAD_QUEUE_KEY]: entries } = await chrome.storage.local.get(DOWNLOAD_QUEUE_KEY);
+  return Array.isArray(entries) ? entries : [];
+}
+function saveDownloadQueue(entries) {
+  const clean = Array.isArray(entries) ? entries : [];
+  queueWrites = queueWrites.catch(() => {}).then(() =>
+    clean.length ? chrome.storage.local.set({ [DOWNLOAD_QUEUE_KEY]: clean }) : chrome.storage.local.remove(DOWNLOAD_QUEUE_KEY)
+  );
+  return queueWrites;
+}
+async function resumeSavedQueue() {
+  try {
+    const entries = await loadDownloadQueue();
+    if (entries.some(entry => !entry.paused)) await ensureEngine();
+  } catch (e) {
+    console.warn('[LibSaver] Восстановление очереди:', e.message);
+  }
+}
+
 // Движку: поднять offscreen-документ; сохранить собранный им файл (в offscreen нет chrome.downloads)
 function handleEngineMessage(request, sender, sendResponse) {
   if (request.action === 'ensureEngine') {
@@ -324,6 +351,28 @@ function handleEngineMessage(request, sender, sendResponse) {
     // Скрипту на странице сайта: в какой он вкладке (нужно окну расширения поверх сайта)
     sendResponse({ tabId: sender.tab?.id, url: sender.tab?.url });
     return;
+  }
+  if (request.action === 'getDownloadQueue') {
+    if (sender.tab) {
+      sendResponse({ ok: false, entries: [] });
+      return;
+    }
+    loadDownloadQueue().then(
+      entries => sendResponse({ ok: true, entries }),
+      error => { console.error('[LibSaver] getDownloadQueue', error); sendResponse({ ok: false, entries: [] }); }
+    );
+    return true;
+  }
+  if (request.action === 'saveDownloadQueue') {
+    if (sender.tab || !Array.isArray(request.entries)) {
+      sendResponse(false);
+      return;
+    }
+    saveDownloadQueue(request.entries).then(
+      () => sendResponse(true),
+      error => { console.error('[LibSaver] saveDownloadQueue', error); sendResponse(false); }
+    );
+    return true;
   }
   if (request.action === 'markDownloaded') {
     // Как saveFile: учёт скачанных глав пишет только движок, не страница сайта

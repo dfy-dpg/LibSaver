@@ -317,94 +317,12 @@ class PdfFormatter extends BaseFormatter {
       addLog(`[${i + 1}/${chapters.length}] ЗАГРУЗКА: ${ch.displayTitle}...`);
 
       // Определяем branch_id
-      let branchId = null;
-      let selectedTranslatorName = 'Неизвестный';
-
-      // Функция для получения имени переводчика из chapter.branches по branch_id
-      const getTranslatorNameFromBranches = (targetBranchId) => {
-        if (!ch.branches || !Array.isArray(ch.branches)) {
-          return 'Неизвестный';
-        }
-        const normalizedTargetId = targetBranchId === null ? 'null' : String(targetBranchId);
-        const branch = ch.branches.find(b => {
-          const branchBranchId = b.branch_id === null ? 'null' : String(b.branch_id);
-          return branchBranchId === normalizedTargetId;
-        });
-        if (branch && branch.teams && branch.teams.length > 0) {
-          return branch.teams[0].name || 'Неизвестный';
-        }
-        return 'Неизвестный';
-      };
-
-      if (chapterBranchOverrides[ch.id]) {
-        const translatorKey = chapterBranchOverrides[ch.id];
-        branchId = translatorKey.split('_')[0];
-        selectedTranslatorName = getTranslatorNameFromBranches(branchId);
-      } else if (translatorPriority.length > 0 && ch.branches && Array.isArray(ch.branches)) {
-        for (const translatorKey of translatorPriority) {
-          const priorityBranchId = translatorKey.split('_')[0];
-          const hasBranch = ch.branches.some(branch => {
-            const branchBranchId = branch.branch_id === null ? 'null' : String(branch.branch_id);
-            return branchBranchId === priorityBranchId;
-          });
-          if (hasBranch) {
-            branchId = priorityBranchId;
-            selectedTranslatorName = getTranslatorNameFromBranches(branchId);
-            break;
-          }
-        }
-      } else if (ch.branches && ch.branches.length > 0) {
-        branchId = ch.branches[0].branch_id;
-        selectedTranslatorName = getTranslatorNameFromBranches(branchId);
-      }
-
-      // Определяем правильный chapter_id
-      let chapterId = ch.id;
-      if (branchId && ch.branches && Array.isArray(ch.branches)) {
-        const branchChapter = ch.branches.find(b => String(b.branch_id) === String(branchId));
-        if (branchChapter) {
-          chapterId = branchChapter.id;
-        }
-      }
+      const { branchId, chapterId, selectedTranslatorName } = this.resolveChapterBranch(ch);
 
       // Загружаем страницы
-      let pagesResult;
-      let shouldRetry = false;
-      do {
-        shouldRetry = false;
-        try {
-          pagesResult = await this.loadMangaChapterPages(tabId, chapterId, ch.volume, ch.number, slug, imageServer, branchId, selectedTranslatorName);
-
-          // Логируем переводчик если включен debugMode
-          if (pagesResult.success && pagesResult.translatorInfo && this.options.debug && this.options.onTranslatorSelected) {
-            const tempChapter = { volume: ch.volume, number: ch.number };
-            this.options.onTranslatorSelected(
-              tempChapter,
-              selectedTranslatorName,
-              branchId,
-              pagesResult.translatorInfo.downloadedTranslatorName,
-              pagesResult.translatorInfo.downloadedBranchId
-            );
-          }
-        } catch (error) {
-          addLog(`Ошибка загрузки страниц: ${error.message}`, true);
-
-          if (this.options.onChapterError) {
-            const errorResult = await this.options.onChapterError(ch, error, i);
-            if (errorResult && errorResult.shouldRetry) {
-              shouldRetry = true;
-              continue;
-            } else {
-              break;
-            }
-          } else {
-            break;
-          }
-        }
-      } while (shouldRetry);
-
-      if (!pagesResult || !pagesResult.success) {
-        addLog(`Не удалось загрузить страницы для главы ${ch.displayTitle}: ${pagesResult?.error || 'Unknown error'}`, true);
+      const pagesResult = await this.loadMangaChapterPagesWithPrompt(tabId, chapterId, ch, slug, imageServer, branchId, selectedTranslatorName, i);
+      if (!pagesResult) {
+        addLog(`Не удалось загрузить страницы для главы ${ch.displayTitle}`, true);
         continue;
       }
 
@@ -500,37 +418,13 @@ class PdfFormatter extends BaseFormatter {
 
       addLog(`[${i + 1}/${chapters.length}] ЗАГРУЗКА: ${ch.displayTitle}...`);
 
-      let chapterContent, attachments;
-      let shouldRetry = false;
-
-      do {
-        shouldRetry = false;
-        try {
-          const result = await this.fetchChapterData(ch);
-          chapterContent = result.chapterContent;
-          attachments = result.attachments;
-        } catch (error) {
-          addLog(`Ошибка загрузки главы: ${error.message}`, true);
-
-          if (this.options.onChapterError) {
-            const errorResult = await this.options.onChapterError(ch, error, i);
-            if (errorResult && errorResult.shouldRetry) {
-              addLog(`Повторная попытка загрузки главы...`);
-              shouldRetry = true;
-              continue;
-            } else {
-              break;
-            }
-          } else {
-            break;
-          }
-        }
-      } while (shouldRetry);
-
-      if (!chapterContent) {
+      const chapterData = await this.fetchChapterWithRetryPrompt(ch, i);
+      if (!chapterData) {
         addLog(`Не удалось загрузить главу ${ch.displayTitle}`, true);
         continue;
       }
+      const chapterContent = chapterData.chapterContent;
+      const attachments = chapterData.attachments;
 
       // Проверяем на старый формат (HTML string)
       if (this.isRanobe && typeof chapterContent === 'string') {
@@ -734,56 +628,19 @@ class PdfFormatter extends BaseFormatter {
       node = node.replace(/\n/g, ' ');
 
       // Если есть attachments, встраиваем их в HTML перед парсингом
-      if (context.attachments && Array.isArray(context.attachments) && context.attachments.length > 0) {
-        const tempDiv = document.createElement('div');
-        tempDiv.innerHTML = node;
-
-        // Находим все элементы и вставляем картинки из attachments в правильные места
-        const existingImages = tempDiv.querySelectorAll('img');
-        if (existingImages.length === 0 && context.attachments.length > 0) {
-          // Если в HTML нет картинок, добавляем все attachments в конец
-          for (const attachment of context.attachments) {
-            const imgUrl = attachment.url;
-            if (imgUrl) {
-              const img = document.createElement('img');
-              img.src = imgUrl;
-              img.alt = attachment.name || 'Иллюстрация';
-              tempDiv.appendChild(img);
-            }
-          }
-        } else {
-          // Если есть img теги, заменяем пустые src на реальные URL из attachments
-          let attachmentIndex = 0;
-          for (const img of existingImages) {
-            const src = img.getAttribute('src');
-            if (!src || src === '' || src.startsWith('data:image')) {
-              if (attachmentIndex < context.attachments.length) {
-                const attachment = context.attachments[attachmentIndex];
-                img.src = attachment.url;
-                img.alt = attachment.name || 'Иллюстрация';
-                attachmentIndex++;
-              }
-            }
-          }
-        }
-
-        node = tempDiv.innerHTML;
-      }
+      node = this.prepareLegacyHtmlChapter(node, context.attachments);
 
       if (disableImages) {
         const parser = new DOMParser();
         const doc = parser.parseFromString(`<div>${node}</div>`, 'text/html');
-        const images = doc.querySelectorAll('img');
-        for (const img of images) {
-          const alt = img.alt || '';
-          const placeholder = alt ? `<span class="image-placeholder">[Изображение пропущено: ${alt}]</span>` : '<span class="image-placeholder">[Изображение пропущено]</span>';
-          img.outerHTML = placeholder;
-        }
+        this.sanitizeChapterDom(doc.body);
+        this.replaceImagesWithPlaceholders(doc, true);
         return doc.body.innerHTML;
       }
 
       const parser = new DOMParser();
       const doc = parser.parseFromString(`<div>${node}</div>`, 'text/html');
+      this.sanitizeChapterDom(doc.body);
 
       const images = doc.querySelectorAll('img');
       for (const img of images) {
@@ -1031,20 +888,34 @@ class PdfFormatter extends BaseFormatter {
   }
 
   wrapText(text, maxWidth, fontSize, font) {
-    const words = text.split(' ');
+    const words = String(text ?? '').split(' ');
     const lines = [];
     let currentLine = '';
 
     for (const word of words) {
       const testLine = currentLine ? `${currentLine} ${word}` : word;
-      const width = this.textWidth(testLine, fontSize, font);
-
-      if (width < maxWidth) {
+      if (this.textWidth(testLine, fontSize, font) < maxWidth) {
         currentLine = testLine;
-      } else {
-        if (currentLine) {
-          lines.push(currentLine);
+        continue;
+      }
+      if (currentLine) {
+        lines.push(currentLine);
+        currentLine = '';
+      }
+      // Длинные слова (ссылки, CJK без пробелов) режем по символам, чтобы не уходили за правый край
+      if (this.textWidth(word, fontSize, font) >= maxWidth) {
+        let part = '';
+        for (const ch of word) {
+          const candidate = part + ch;
+          if (part && this.textWidth(candidate, fontSize, font) >= maxWidth) {
+            lines.push(part);
+            part = ch;
+          } else {
+            part = candidate;
+          }
         }
+        currentLine = part;
+      } else {
         currentLine = word;
       }
     }
@@ -1105,15 +976,40 @@ class PdfFormatter extends BaseFormatter {
     return runs;
   }
 
+  // Заменяет символы без глифа в font (например, эмодзи вне запасных шрифтов) безопасным заместителем, чтобы pdf-lib не упал
+  safeRunText(text, font) {
+    const supported = this.charsOf(font);
+    const replacement = supported.has(63) ? '?' : (supported.has(32) ? ' ' : '');
+    let safe = '';
+    for (const char of text) {
+      safe += supported.has(char.codePointAt(0)) ? char : replacement;
+    }
+    return safe;
+  }
+
   textWidth(text, size, font) {
-    return this.textRuns(text, font).reduce((width, run) => width + run.font.widthOfTextAtSize(run.text, size), 0);
+    return this.textRuns(text, font).reduce((width, run) => {
+      try {
+        return width + run.font.widthOfTextAtSize(run.text, size);
+      } catch (e) {
+        const safe = this.safeRunText(run.text, run.font);
+        return width + (safe ? run.font.widthOfTextAtSize(safe, size) : 0);
+      }
+    }, 0);
   }
 
   drawTextRuns(page, text, options) {
     let x = options.x;
     for (const run of this.textRuns(text, options.font)) {
-      page.drawText(run.text, { ...options, x, font: run.font });
-      x += run.font.widthOfTextAtSize(run.text, options.size);
+      let chunk = run.text;
+      try {
+        run.font.widthOfTextAtSize(chunk, options.size);
+      } catch (e) {
+        chunk = this.safeRunText(chunk, run.font);
+      }
+      if (!chunk) continue;
+      page.drawText(chunk, { ...options, x, font: run.font });
+      x += run.font.widthOfTextAtSize(chunk, options.size);
     }
   }
 }

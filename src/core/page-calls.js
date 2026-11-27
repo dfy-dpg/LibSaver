@@ -182,5 +182,26 @@ const PAGE_CALLS = {
     } catch (e) {
       return { success: false, error: e.toString() };
     }
+  },
+  // RanobeLIB: запрос главы из вкладки сайта передаёт JWT-токен и Site-Id (для 18+ / закрытых глав). Повторами и паузами управляет base.js
+  ranobeChapter: async (url) => {
+    const config = libsaverSiteConfig(window.location.href);
+    if (!config || typeof url !== 'string' || !url.startsWith(`${config.apiDomain}/api/`)) {
+      return { ok: false, status: 400, statusText: 'Недопустимый запрос', error: 'Недопустимый запрос' };
+    }
+    try {
+      const headers = libsaverApiHeaders(config);
+      delete headers['Content-Type'];
+      const response = await fetch(url, { headers });
+      const bodyText = await response.text();
+      return {
+        ok: response.ok,
+        status: response.status,
+        statusText: response.statusText || '',
+        bodyText
+      };
+    } catch (e) {
+      return { ok: false, status: 0, statusText: e?.message || 'Network error', error: e?.message || String(e) };
+    }
   }
 };

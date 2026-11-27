@@ -200,7 +200,11 @@ class Fb2Formatter extends BaseFormatter {
         this.options.addLog(`[${i + 1}/${filteredChapters.length}] ЗАГРУЗКА: ${ch.displayTitle}...`);
       }
 
-      const { chapterContent, attachments } = await this.fetchChapterData(ch);
+      const chapterData = await this.fetchChapterWithRetryPrompt(ch, i);
+      if (!chapterData) {
+        continue;
+      }
+      const { chapterContent, attachments } = chapterData;
 
       // Проверяем на старый формат (только для ранобэ)
       if (this.isRanobe && typeof chapterContent === 'string') {
@@ -430,44 +434,11 @@ class Fb2Formatter extends BaseFormatter {
 
     if (typeof node === 'string') {
       // Если есть attachments, встраиваем их в HTML перед парсингом
-      if (context.attachments && Array.isArray(context.attachments) && context.attachments.length > 0) {
-        const tempDiv = document.createElement('div');
-        tempDiv.innerHTML = node;
-
-        // Находим все элементы и вставляем картинки из attachments в правильные места
-        const existingImages = tempDiv.querySelectorAll('img');
-        if (existingImages.length === 0 && context.attachments.length > 0) {
-          // Если в HTML нет картинок, добавляем все attachments в конец
-          for (const attachment of context.attachments) {
-            const imgUrl = attachment.url;
-            if (imgUrl) {
-              const img = document.createElement('img');
-              img.src = imgUrl;
-              img.alt = attachment.name || 'Иллюстрация';
-              tempDiv.appendChild(img);
-            }
-          }
-        } else {
-          // Если есть img теги, заменяем пустые src на реальные URL из attachments
-          let attachmentIndex = 0;
-          for (const img of existingImages) {
-            const src = img.getAttribute('src');
-            if (!src || src === '' || src.startsWith('data:image')) {
-              if (attachmentIndex < context.attachments.length) {
-                const attachment = context.attachments[attachmentIndex];
-                img.src = attachment.url;
-                img.alt = attachment.name || 'Иллюстрация';
-                attachmentIndex++;
-              }
-            }
-          }
-        }
-
-        node = tempDiv.innerHTML;
-      }
+      node = this.prepareLegacyHtmlChapter(node, context.attachments);
 
       const parser = new DOMParser();
       const doc = parser.parseFromString(`<div>${node}</div>`, 'text/html');
+      this.sanitizeChapterDom(doc.body);
       // Без картинок разметку всё равно переводим в FB2 ниже, а не экранируем: иначе в книге видны теги
       if (disableImages) this.replaceImagesWithPlaceholders(doc, false);
 

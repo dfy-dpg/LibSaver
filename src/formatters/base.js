@@ -97,10 +97,11 @@ class BaseFormatter {
 
   async fetchWithRetry(url, options = {}, maxRetries = 5) {
     const delays = [5000, 10000, 15000];
+    const requester = options.requester || (() => fetch(url, options));
     let lastError;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       try {
-        const response = await fetch(url, options);
+        const response = await requester(url);
 
         if (attempt === 0 && !response.ok) {
           if (this.options.addLog) {
@@ -111,6 +112,7 @@ class BaseFormatter {
         if (response.ok) return response;
 
         if (response.status === 429) {
+          this.options.onRateLimitError?.();
           if (attempt < maxRetries) {
             const delay = delays[Math.min(attempt, delays.length - 1)];
             if (this.options.addLog) {
@@ -124,12 +126,13 @@ class BaseFormatter {
         }
 
         if (response.status >= 500) {
+          this.options.onRateLimitError?.();
           if (this.options.addLog) {
             this.options.addLog(`Server error (${response.status}), adaptive speed reduced`, true);
           }
-        } else if (response.status !== 408) {
+        } else if (response.status !== 408 && response.status !== 0) {
           // 404/403 и прочие 4xx повтор не исправит — не ждём зря минуту
-          throw Object.assign(new Error(`HTTP ${response.status}: ${response.statusText}`), { noRetry: true });
+          throw Object.assign(new Error(`HTTP ${response.status}: ${response.statusText}`), { noRetry: true, status: response.status });
         }
 
         if (attempt < maxRetries) {
@@ -138,6 +141,8 @@ class BaseFormatter {
             this.options.addLog(`Request failed (${response.status}), retrying in ${delay/1000}s (attempt ${attempt + 1}/${maxRetries + 1})`);
           }
           await new Promise(resolve => setTimeout(resolve, delay));
+        } else {
+          lastError = new Error(response.error || `HTTP ${response.status}: ${response.statusText}`);
         }
       } catch (error) {
         if (error.noRetry) throw error;
@@ -154,86 +159,174 @@ class BaseFormatter {
     throw lastError || new Error('Max retries exceeded');
   }
 
-  async fetchChapterData(ch) {
-    const slug = this.options.slug;
-    
-    // Используем переданную функцию trackRequest если она есть
-    if (this.options.trackRequest) {
-      await this.options.trackRequest();
-    }
-    
-    // Определяем branch_id для выбора перевода
+  /**
+   * Определяет выбранный переводчик и ID главы для ветки (единообразно для ранобэ и манги).
+   * @param {Object} ch - Данные главы
+   * @returns {{ branchId: ?string, chapterId: *, selectedTranslatorName: string }}
+   */
+  resolveChapterBranch(ch) {
     const allChapters = this.options.chapters || [];
-    const hasTitleTranslationVariants = allChapters.some(chapter => 
-        chapter.branches && Array.isArray(chapter.branches) && chapter.branches.some(branch => 
-            branch.branch_id !== null
-        )
+    const hasTitleTranslationVariants = allChapters.some(chapter =>
+      chapter.branches && Array.isArray(chapter.branches) && chapter.branches.some(branch =>
+        branch.branch_id !== null
+      )
     );
 
     let branchId = null;
     const chapterBranchOverrides = this.options.chapterBranchOverrides || {};
     const translatorPriority = this.options.translatorPriority || [];
 
-    // Функция для получения имени переводчика из ch.branches по branch_id
     const getTranslatorNameFromBranches = (targetBranchId) => {
-        if (!ch.branches || !Array.isArray(ch.branches)) {
-            return 'Неизвестный';
-        }
-        const normalizedTargetId = targetBranchId === null ? 'null' : String(targetBranchId);
-        const branch = ch.branches.find(b => {
-            const branchBranchId = b.branch_id === null ? 'null' : String(b.branch_id);
-            return branchBranchId === normalizedTargetId;
-        });
-        if (branch && branch.teams && branch.teams.length > 0) {
-            return branch.teams[0].name || 'Неизвестный';
-        }
+      if (!ch.branches || !Array.isArray(ch.branches)) {
         return 'Неизвестный';
+      }
+      const normalizedTargetId = targetBranchId === null ? 'null' : String(targetBranchId);
+      const branch = ch.branches.find(b => {
+        const branchBranchId = b.branch_id === null ? 'null' : String(b.branch_id);
+        return branchBranchId === normalizedTargetId;
+      });
+      if (branch && branch.teams && branch.teams.length > 0) {
+        return branch.teams[0].name || 'Неизвестный';
+      }
+      return 'Неизвестный';
     };
 
-    let selectedTranslatorName = null;
-
-    if (hasTitleTranslationVariants) {
-        if (chapterBranchOverrides[ch.id]) {
-            const translatorKey = chapterBranchOverrides[ch.id];
-            branchId = translatorKey.split('_')[0];
-            // Получаем имя выбранного переводчика из ch.branches
+    let selectedTranslatorName = 'Неизвестный';
+    if (hasTitleTranslationVariants || chapterBranchOverrides[ch.id] || translatorPriority.length > 0) {
+      if (chapterBranchOverrides[ch.id]) {
+        const translatorKey = chapterBranchOverrides[ch.id];
+        branchId = translatorKey.split('_')[0];
+        selectedTranslatorName = getTranslatorNameFromBranches(branchId);
+      } else if (translatorPriority.length > 0 && ch.branches && Array.isArray(ch.branches)) {
+        for (const translatorKey of translatorPriority) {
+          const priorityBranchId = translatorKey.split('_')[0];
+          const hasBranch = ch.branches.some(branch => {
+            const branchBranchId = branch.branch_id === null ? 'null' : String(branch.branch_id);
+            return branchBranchId === priorityBranchId;
+          });
+          if (hasBranch) {
+            branchId = priorityBranchId;
             selectedTranslatorName = getTranslatorNameFromBranches(branchId);
-        } else if (translatorPriority.length > 0 && ch.branches && Array.isArray(ch.branches)) {
-            for (const translatorKey of translatorPriority) {
-                const priorityBranchId = translatorKey.split('_')[0];
-                const hasBranch = ch.branches.some(branch => {
-                    const branchBranchId = branch.branch_id === null ? 'null' : String(branch.branch_id);
-                    return branchBranchId === priorityBranchId;
-                });
-                if (hasBranch) {
-                    branchId = priorityBranchId;
-                    // Получаем имя выбранного переводчика из ch.branches
-                    selectedTranslatorName = getTranslatorNameFromBranches(branchId);
-                    break;
-                }
-            }
+            break;
+          }
         }
-    } else {
-        // Если нет вариантов перевода, проверяем есть ли хоть один branch
-        if (ch.branches && ch.branches.length > 0) {
-            branchId = ch.branches[0].branch_id;
-            selectedTranslatorName = getTranslatorNameFromBranches(branchId);
-        }
+      }
     }
 
+    if (branchId === null && ch.branches && ch.branches.length > 0) {
+      branchId = ch.branches[0].branch_id;
+      selectedTranslatorName = getTranslatorNameFromBranches(branchId);
+    }
+
+    let chapterId = ch.id;
+    if (branchId !== null && branchId !== undefined && ch.branches && Array.isArray(ch.branches)) {
+      const branchChapter = ch.branches.find(b => String(b.branch_id) === String(branchId));
+      if (branchChapter) {
+        chapterId = branchChapter.id;
+      }
+    }
+
+    return { branchId, chapterId, selectedTranslatorName };
+  }
+
+  /**
+   * Загружает одну главу с поддержкой диалога Повторить / Пропустить (onChapterError).
+   * @param {Object} ch - Данные главы
+   * @param {number} index - Индекс главы
+   * @returns {Promise<?{ chapterContent: *, attachments: Array }>}
+   */
+  async fetchChapterWithRetryPrompt(ch, index) {
+    for (;;) {
+      try {
+        return await this.fetchChapterData(ch);
+      } catch (error) {
+        if (this.options.addLog) {
+          this.options.addLog(`Ошибка загрузки главы: ${error.message}`, true);
+        }
+        if (this.options.onChapterError) {
+          const errorResult = await this.options.onChapterError(ch, error, index);
+          if (errorResult && errorResult.shouldRetry) {
+            this.options.addLog?.(`Повторная попытка загрузки главы...`);
+            continue;
+          }
+          return null;
+        }
+        throw error;
+      }
+    }
+  }
+
+  async fetchChapterData(ch) {
+    const slug = this.options.slug;
+
+    // Используем переданную функцию trackRequest если она есть
+    if (this.options.trackRequest) {
+      await this.options.trackRequest();
+    }
+
+    const { branchId, selectedTranslatorName } = this.resolveChapterBranch(ch);
     const branchParam = (branchId && branchId !== 'null') ? `&branch_id=${branchId}` : '';
-    
+
     const urls = [
       `https://api.cdnlibs.org/api/manga/${slug}/chapter?number=${ch.number}&volume=${ch.volume}${branchParam}`,
       `https://api.cdnlibs.org/api/manga/${slug}/chapters/players?chapter_ids[]=${ch.id}`
     ];
 
+    // При наличии открытой вкладки сайта запрашиваем через неё (передаются JWT и Site-Id для 18+/закрытых глав);
+    // без открытой вкладки сначала пробуем прямой fetch, а при 401/403 просим вкладку через pageCall.
+    const siteKey = this.options.siteKey || 'ranobelib';
+    const tabId = this.options.tabId;
+    const canExecInTab = typeof findSiteTab === 'function' && typeof execPageCall === 'function';
+    const canWaitForTab = typeof pageCall === 'function' && (this.options.siteKey || tabId != null);
+
+    const wrapTabResult = res => {
+      if (!res) throw new Error('Пустой ответ вкладки');
+      const bytes = new TextEncoder().encode(res.bodyText || '');
+      return {
+        ok: !!res.ok,
+        status: res.status || 0,
+        statusText: res.statusText || '',
+        error: res.error,
+        arrayBuffer: async () => bytes.buffer
+      };
+    };
+
+    const requestChapterPayload = async (url) => {
+      if (canExecInTab) {
+        const liveTabId = await findSiteTab(siteKey, tabId);
+        if (liveTabId != null) {
+          try {
+            return await this.fetchWithRetry(url, {
+              requester: async u => wrapTabResult(await execPageCall(liveTabId, 'ranobeChapter', [u]))
+            });
+          } catch (err) {
+            if (err.tabGone && canWaitForTab) {
+              return await this.fetchWithRetry(url, {
+                requester: async u => wrapTabResult(await pageCall(siteKey, 'ranobeChapter', [u], tabId))
+              });
+            }
+            throw err;
+          }
+        }
+      }
+      try {
+        return await this.fetchWithRetry(url);
+      } catch (err) {
+        if ((err.status === 401 || err.status === 403) && canWaitForTab) {
+          return await this.fetchWithRetry(url, {
+            requester: async u => wrapTabResult(await pageCall(siteKey, 'ranobeChapter', [u], tabId))
+          });
+        }
+        throw err;
+      }
+    };
+
     let lastError = null;
 
     for (const url of urls) {
       try {
-        const resp = await this.fetchWithRetry(url);
-        if (!resp.ok) {
+        const resp = await requestChapterPayload(url);
+        if (!resp || !resp.ok) {
           continue;
         }
 
@@ -282,9 +375,6 @@ class BaseFormatter {
               }
               continue;
             }
-          }
-          if (typeof data.content === 'object') {
-            return { chapterContent: data.content, attachments };
           }
           return { chapterContent: data.content, attachments };
         }
@@ -430,54 +520,7 @@ class BaseFormatter {
         const ctx = canvas.getContext('2d');
         ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
 
-        // Определяем формат вывода
-        const jpegQuality = this.options.jpegQuality || 1.0;
-        let outputFormat = 'image/jpeg';
-        let outputQuality = jpegQuality;
-
-        if (imageFormat === 'original') {
-          // Сохраняем оригинальный формат если возможно
-          if (originalType === 'image/png') {
-            outputFormat = 'image/png';
-            outputQuality = undefined; // PNG не поддерживает качество
-          } else if (originalType === 'image/webp') {
-            outputFormat = 'image/webp';
-            outputQuality = jpegQuality;
-          }
-        } else if (imageFormat === 'original-png') {
-          // Сохраняем PNG/JPEG как есть, WebP/AVIF/GIF → PNG
-          if (originalType === 'image/png') {
-            outputFormat = 'image/png';
-            outputQuality = undefined;
-          } else if (originalType === 'image/jpeg') {
-            outputFormat = 'image/jpeg';
-            outputQuality = jpegQuality;
-          } else {
-            // WebP/AVIF/GIF → PNG
-            outputFormat = 'image/png';
-            outputQuality = undefined;
-          }
-        } else if (imageFormat === 'original-jpeg') {
-          // Сохраняем PNG/JPEG как есть, WebP/AVIF/GIF → JPEG
-          if (originalType === 'image/png') {
-            outputFormat = 'image/png';
-            outputQuality = undefined;
-          } else if (originalType === 'image/jpeg') {
-            outputFormat = 'image/jpeg';
-            outputQuality = jpegQuality;
-          } else {
-            // WebP/AVIF/GIF → JPEG
-            outputFormat = 'image/jpeg';
-            outputQuality = jpegQuality;
-          }
-        } else if (imageFormat === 'png') {
-          outputFormat = 'image/png';
-          outputQuality = undefined;
-        } else if (imageFormat === 'webp') {
-          outputFormat = 'image/webp';
-          outputQuality = jpegQuality;
-        }
-        // для jpeg оставляем дефолт
+        const { outputFormat, outputQuality } = this.resolveOutputImageFormat(originalType, imageFormat);
 
         const blob = await new Promise(resolve => canvas.toBlob(resolve, outputFormat, outputQuality));
         const finalSize = blob.size;
@@ -670,13 +713,88 @@ class BaseFormatter {
     return fileName.replace(/[\\/:*?"<>|]/g, '#');
   }
 
+  /**
+   * Подбирает MIME и качество вывода на основе исходного типа и выбранной настройки формата.
+   */
+  resolveOutputImageFormat(originalType, imageFormat = 'original') {
+    const jpegQuality = this.options.jpegQuality || 1.0;
+    if (imageFormat === 'png') return { outputFormat: 'image/png', outputQuality: undefined };
+    if (imageFormat === 'webp') return { outputFormat: 'image/webp', outputQuality: jpegQuality };
+    if (imageFormat === 'original') {
+      if (originalType === 'image/png') return { outputFormat: 'image/png', outputQuality: undefined };
+      if (originalType === 'image/webp') return { outputFormat: 'image/webp', outputQuality: jpegQuality };
+      return { outputFormat: 'image/jpeg', outputQuality: jpegQuality };
+    }
+    if (imageFormat === 'original-png') {
+      if (originalType === 'image/jpeg') return { outputFormat: 'image/jpeg', outputQuality: jpegQuality };
+      return { outputFormat: 'image/png', outputQuality: undefined };
+    }
+    if (imageFormat === 'original-jpeg') {
+      if (originalType === 'image/png') return { outputFormat: 'image/png', outputQuality: undefined };
+      return { outputFormat: 'image/jpeg', outputQuality: jpegQuality };
+    }
+    return { outputFormat: 'image/jpeg', outputQuality: jpegQuality };
+  }
+
+  /**
+   * Преобразует относительный адрес вложения к активному зеркалу тайтла (или к ranobelib.me по умолчанию).
+   */
+  resolveAttachmentUrl(rawUrl) {
+    if (!rawUrl) return rawUrl;
+    if (/^https?:\/\//i.test(rawUrl)) return rawUrl;
+    if (rawUrl.startsWith('//')) return `https:${rawUrl}`;
+    let base = 'https://ranobelib.me';
+    try {
+      if (this.options.sourceUrl) base = new URL(this.options.sourceUrl).origin;
+    } catch { /* fallback */ }
+    return `${base}${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`;
+  }
+
+  /**
+   * Подготавливает HTML-главу старого формата: встраивает вложения и разрешает относительные адреса.
+   */
+  prepareLegacyHtmlChapter(html, attachments) {
+    if (!Array.isArray(attachments) || attachments.length === 0) return html;
+    const tempDiv = document.createElement('div');
+    tempDiv.innerHTML = html;
+    const existingImages = tempDiv.querySelectorAll('img');
+    if (existingImages.length === 0) {
+      for (const attachment of attachments) {
+        const imgUrl = this.resolveAttachmentUrl(attachment.url);
+        if (imgUrl) {
+          const img = document.createElement('img');
+          img.src = imgUrl;
+          img.alt = attachment.name || 'Иллюстрация';
+          tempDiv.appendChild(img);
+        }
+      }
+    } else {
+      let attachmentIndex = 0;
+      for (const img of existingImages) {
+        const src = img.getAttribute('src');
+        if (!src || src === '' || src.startsWith('data:image')) {
+          if (attachmentIndex < attachments.length) {
+            const attachment = attachments[attachmentIndex];
+            const imgUrl = this.resolveAttachmentUrl(attachment.url);
+            if (imgUrl) img.src = imgUrl;
+            img.alt = attachment.name || 'Иллюстрация';
+            attachmentIndex++;
+          }
+        } else if (src.startsWith('/')) {
+          img.src = this.resolveAttachmentUrl(src);
+        }
+      }
+    }
+    return tempDiv.innerHTML;
+  }
+
   buildAttachmentMap(attachments) {
     const attachmentMap = {};
     if (Array.isArray(attachments)) {
       for (const att of attachments) {
         if (!att.url) continue;
         const entry = {
-          url: att.url.startsWith('http') ? att.url : `https://ranobelib.me${att.url}`,
+          url: this.resolveAttachmentUrl(att.url),
           extension: att.extension || 'jpg'
         };
         // картинку в тексте главы ищут по UUID (новый формат) или по имени файла (старый)
@@ -751,102 +869,83 @@ class BaseFormatter {
     }
 
     const img = new Image();
-    await new Promise((resolve, reject) => {
-      img.onload = resolve;
-      img.onerror = reject;
-      img.src = URL.createObjectURL(blob);
-    });
+    const objectUrl = URL.createObjectURL(blob);
+    try {
+      await new Promise((resolve, reject) => {
+        img.onload = resolve;
+        img.onerror = reject;
+        img.src = objectUrl;
+      });
 
-    const originalType = blob.type;
-    const width = img.width;
-    const height = img.height;
-    const smallerSide = Math.min(width, height);
-    const largerSide = Math.max(width, height);
+      const originalType = blob.type;
+      const width = img.width;
+      const height = img.height;
+      const smallerSide = Math.min(width, height);
+      const largerSide = Math.max(width, height);
 
-    // Определяем размер для resize
-    const qualityMap = {
-      '2K': 1600,
-      'QHD': 1440,
-      'FHD': 1080,
-      'HD': 720,
-      'qHD': 540,
-      'SD': 480
-    };
-    const targetSize = qualityMap[quality];
+      // Определяем размер для resize
+      const qualityMap = {
+        '2K': 1600,
+        'QHD': 1440,
+        'FHD': 1080,
+        'HD': 720,
+        'qHD': 540,
+        'SD': 480
+      };
+      const targetSize = qualityMap[quality];
 
-    if (!targetSize) {
-      URL.revokeObjectURL(img.src);
-      return blob;
-    }
+      if (!targetSize) {
+        return blob;
+      }
 
-    const resizeMethod = this.options.resizeMethod || 'MIN_SIDE';
-    const adaptiveRatio = this.options.adaptiveRatio || 3;
-    let targetWidth = width;
-    let targetHeight = height;
+      const resizeMethod = this.options.resizeMethod || 'MIN_SIDE';
+      const adaptiveRatio = this.options.adaptiveRatio || 3;
+      let targetWidth = width;
+      let targetHeight = height;
 
-    if (resizeMethod === 'ADAPTIVE') {
-      const aspectRatio = largerSide / smallerSide;
-      if (aspectRatio > adaptiveRatio) {
-        if (largerSide > targetSize) {
-          const ratio = targetSize / largerSide;
-          targetWidth = Math.round(width * ratio);
-          targetHeight = Math.round(height * ratio);
+      if (resizeMethod === 'ADAPTIVE') {
+        const aspectRatio = largerSide / smallerSide;
+        if (aspectRatio > adaptiveRatio) {
+          if (largerSide > targetSize) {
+            const ratio = targetSize / largerSide;
+            targetWidth = Math.round(width * ratio);
+            targetHeight = Math.round(height * ratio);
+          }
+        } else {
+          if (smallerSide > targetSize) {
+            const ratio = targetSize / smallerSide;
+            targetWidth = Math.round(width * ratio);
+            targetHeight = Math.round(height * ratio);
+          }
         }
-      } else {
+      } else if (resizeMethod === 'MIN_SIDE') {
         if (smallerSide > targetSize) {
           const ratio = targetSize / smallerSide;
           targetWidth = Math.round(width * ratio);
           targetHeight = Math.round(height * ratio);
         }
+      } else if (resizeMethod === 'MAX_SIDE') {
+        if (largerSide > targetSize) {
+          const ratio = targetSize / largerSide;
+          targetWidth = Math.round(width * ratio);
+          targetHeight = Math.round(height * ratio);
+        }
       }
-    } else if (resizeMethod === 'MIN_SIDE') {
-      if (smallerSide > targetSize) {
-        const ratio = targetSize / smallerSide;
-        targetWidth = Math.round(width * ratio);
-        targetHeight = Math.round(height * ratio);
-      }
-    } else if (resizeMethod === 'MAX_SIDE') {
-      if (largerSide > targetSize) {
-        const ratio = targetSize / largerSide;
-        targetWidth = Math.round(width * ratio);
-        targetHeight = Math.round(height * ratio);
-      }
+
+      // Всегда создаём canvas для конвертации формата (даже если размер не меняется)
+      const canvas = document.createElement('canvas');
+      canvas.width = targetWidth;
+      canvas.height = targetHeight;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+
+      const imageFormat = this.options.imageFormat || 'original';
+      const { outputFormat, outputQuality } = this.resolveOutputImageFormat(originalType, imageFormat);
+
+      return await new Promise(resolve => canvas.toBlob(resolve, outputFormat, outputQuality));
+    } finally {
+      URL.revokeObjectURL(objectUrl);
     }
-
-    // Всегда создаём canvas для конвертации формата (даже если размер не меняется)
-    const canvas = document.createElement('canvas');
-    canvas.width = targetWidth;
-    canvas.height = targetHeight;
-    const ctx = canvas.getContext('2d');
-    ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
-
-    const jpegQuality = this.options.jpegQuality || 1.0;
-    const imageFormat = this.options.imageFormat || 'original';
-    let outputFormat = 'image/jpeg';
-    let outputQuality = jpegQuality;
-
-    if (imageFormat === 'original') {
-      if (originalType === 'image/png') {
-        outputFormat = 'image/png';
-        outputQuality = undefined;
-      } else if (originalType === 'image/webp') {
-        outputFormat = 'image/webp';
-        outputQuality = jpegQuality;
-      }
-    } else if (imageFormat === 'png') {
-      outputFormat = 'image/png';
-      outputQuality = undefined;
-    } else if (imageFormat === 'webp') {
-      outputFormat = 'image/webp';
-      outputQuality = jpegQuality;
-    }
-
-    const resizedBlob = await new Promise(resolve => canvas.toBlob(resolve, outputFormat, outputQuality));
-    URL.revokeObjectURL(img.src);
-
-
-
-    return resizedBlob;
   }
 
   /**
@@ -937,6 +1036,46 @@ class BaseFormatter {
       return { success: false, error: 'Не удалось загрузить страницы главы' };
     } catch (e) {
       return { success: false, error: e.message };
+    }
+  }
+
+  /**
+   * Загружает страницы главы манги с повтором/пропуском (onChapterError) и отладочным логом переводчика.
+   */
+  async loadMangaChapterPagesWithPrompt(tabId, chapterId, chapter, slug, imageServer, branchId, selectedTranslatorName, index) {
+    const volumeNum = chapter.volume || '1';
+    const number = chapter.number || '0';
+    for (;;) {
+      let pagesResult;
+      let err = null;
+      try {
+        pagesResult = await this.loadMangaChapterPages(tabId, chapterId, volumeNum, number, slug, imageServer, branchId, selectedTranslatorName);
+        if (pagesResult?.success) {
+          if (pagesResult.translatorInfo && this.options.debug && this.options.onTranslatorSelected) {
+            this.options.onTranslatorSelected(
+              { volume: volumeNum, number },
+              selectedTranslatorName,
+              branchId,
+              pagesResult.translatorInfo.downloadedTranslatorName,
+              pagesResult.translatorInfo.downloadedBranchId
+            );
+          }
+          return pagesResult;
+        }
+        err = new Error(pagesResult?.error || 'Не удалось загрузить страницы главы');
+      } catch (error) {
+        err = error;
+      }
+
+      this.options.addLog?.(`Ошибка загрузки страниц: ${err.message}`, true);
+      if (this.options.onChapterError) {
+        const errorResult = await this.options.onChapterError(chapter, err, index);
+        if (errorResult && errorResult.shouldRetry) {
+          this.options.addLog?.(`Повторная попытка загрузки главы...`);
+          continue;
+        }
+      }
+      return null;
     }
   }
 

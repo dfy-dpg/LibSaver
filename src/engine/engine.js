@@ -47,7 +47,26 @@ function scheduleState() {
   }, Math.max(0, STATE_INTERVAL - (Date.now() - lastStateAt)));
 }
 
-const queue = createQueue({ run: runTitle, onChange: scheduleState });
+let persistChain = Promise.resolve();
+let hydrationPromise = Promise.resolve();
+const hasQueueStore = () => typeof readSavedQueue === 'function' && typeof writeSavedQueue === 'function';
+
+function persistQueue() {
+  if (!hasQueueStore()) return;
+  persistChain = persistChain.catch(() => {}).then(async () => {
+    await hydrationPromise;
+    await writeSavedQueue(queue.persistedEntries());
+  });
+}
+
+const queue = createQueue({ run: runTitle, onChange: scheduleState, onPersist: persistQueue });
+
+if (hasQueueStore()) {
+  hydrationPromise = Promise.resolve()
+    .then(() => readSavedQueue())
+    .then(entries => queue.restore(entries))
+    .catch(e => console.warn('[LibSaver engine] Восстановление очереди:', e.message));
+}
 
 // Поменять статус идущего тайтла, не трогая остальные поля
 function updateCurrent(status, extra) {
@@ -128,38 +147,48 @@ async function runTitle(item, snapshot) {
   try {
     if (snapshot.siteType === 'anime') {
       downloadControl.resume(); // пауза общая с download.js (её ждёт fetchVideo): прошлая загрузка могла кончиться на паузе
-      return await downloadAnime(snapshot, {
+      const result = await downloadAnime(snapshot, {
         log: (line, isError) => onDownloadEvent({ type: 'log', line, isError }),
         progress: (done, total, part) => onDownloadEvent({ type: 'progress', current: done, total, part }),
         stats: rows => onDownloadEvent({ type: 'stats', stats: rows }),
         isCanceled: () => current.canceled,
         save: saveFile
       });
+      await markDownloaded(snapshot.slug, result?.completeChapters);
+      return result;
     }
     const chapters = snapshotChapters(snapshot);
     const parts = splitParts(chapters, Number(snapshot.stored?.splitChapters) || 0);
     const names = [];
+    const createdUrls = [];
     releaseFile();
     current.progressTotal = parts.length > 1 ? chapters.length : 0;
-    for (const [index, partChapters] of parts.entries()) {
-      let partSnapshot = snapshot;
-      if (partChapters) {
-        partSnapshot = structuredClone(snapshot); // startDownload меняет главы снимка
-        partSnapshot.downloadData.selectedChapterIds = partChapters.map(chapter => chapter.id);
-        current.progressBase = index ? chapters.indexOf(partChapters[0]) : 0;
-        onDownloadEvent({ type: 'log', line: `Часть ${index + 1} из ${parts.length}` });
+    try {
+      for (const [index, partChapters] of parts.entries()) {
+        let partSnapshot = snapshot;
+        if (partChapters) {
+          partSnapshot = structuredClone(snapshot); // startDownload меняет главы снимка
+          partSnapshot.downloadData.selectedChapterIds = partChapters.map(chapter => chapter.id);
+          current.progressBase = index ? chapters.indexOf(partChapters[0]) : 0;
+          onDownloadEvent({ type: 'log', line: `Часть ${index + 1} из ${parts.length}` });
+        }
+        const { blob, filename, completeChapters } = await startDownload(partSnapshot);
+        if (current.canceled) throw canceledError();
+        const name = partChapters ? partFilename(filename, index, parts.length, partChapters) : filename;
+        const url = URL.createObjectURL(typedBlob(blob, name));
+        const extraUrls = createdUrls.slice();
+        createdUrls.push(url);
+        // Держим ссылки на все части до конца загрузки (Chrome читает blob после start downloads.download); «Сохранить ещё раз» — только для одного файла
+        lastFile = { id: parts.length > 1 ? null : item.id, url, extraUrls, filename: name };
+        await saveFile(url, name);
+        names.push(name);
+        await markDownloaded(snapshot.slug, completeChapters);
       }
-      const { blob, filename, completeChapters } = await startDownload(partSnapshot);
-      if (current.canceled) throw canceledError();
-      const name = partChapters ? partFilename(filename, index, parts.length, partChapters) : filename;
-      const url = URL.createObjectURL(typedBlob(blob, name));
-      // Прошлая часть сохранена, пока собиралась эта. shortcut: если части собираются за секунды, Chrome может не успеть прочитать отпущенный blob - тогда держать все ссылки до конца тайтла
-      if (lastFile) URL.revokeObjectURL(lastFile.url);
-      // «Сохранить ещё раз» - только у загрузки одним файлом: у частей сохранилась бы одна последняя
-      lastFile = { id: parts.length > 1 ? null : item.id, url, filename: name };
-      await saveFile(url, name);
-      names.push(name);
-      await markDownloaded(snapshot.slug, completeChapters);
+    } catch (e) {
+      if (!lastFile) {
+        for (const u of createdUrls) URL.revokeObjectURL(u);
+      }
+      throw e;
     }
     return { filename: names.length > 1 ? `частей: ${names.length} · ${names[0]} …` : names[0] };
   } finally {
@@ -235,7 +264,10 @@ function cancel(id) {
 }
 
 function releaseFile() {
-  if (lastFile) URL.revokeObjectURL(lastFile.url);
+  if (lastFile) {
+    URL.revokeObjectURL(lastFile.url);
+    for (const extraUrl of lastFile.extraUrls || []) URL.revokeObjectURL(extraUrl);
+  }
   lastFile = null;
 }
 
@@ -249,7 +281,10 @@ function handleCommand(port, message) {
   switch (message?.cmd) {
     case 'enqueue': post(port, { type: 'enqueueResult', ...queue.enqueue(message.snapshot) }); break;
     case 'pause': if (current) downloadControl.pause(); break;
-    case 'resume': if (current) downloadControl.resume(); break;
+    case 'resume':
+      if (current) downloadControl.resume();
+      else queue.resumePaused?.();
+      break;
     case 'cancel': cancel(message.id); break;
     case 'remove': remove(message.id); break;
     case 'decision': if (message.choice === 'retry' || message.choice === 'skip') downloadControl[message.choice](); break;

@@ -493,3 +493,16 @@ test('populateTranslators: card is hidden if 0 or 1 translator, visible if 2 or 
   assert.equal(list.children.length, 0);
   assert.equal(card.style.display, 'none');
 });
+
+test('rules.json prioritizes cover.cdnlibs.org over cdnlibs.org and includes AnimeLIB image CDN hosts', () => {
+  const rules = JSON.parse(source('src/rules.json'));
+  const coverRule = rules.find(r => r.condition?.urlFilter === '*cover.cdnlibs.org*');
+  const genericCdn = rules.find(r => r.condition?.urlFilter === '*cdnlibs.org*');
+  assert.ok(coverRule && genericCdn);
+  assert.ok(coverRule.priority > genericCdn.priority);
+  for (const host of ['*img2.animelib.org*', '*img3.animelib.org*']) {
+    const rule = rules.find(r => r.condition?.urlFilter === host);
+    assert.ok(rule, host);
+    assert.equal(rule.action.requestHeaders.find(h => h.header === 'Referer')?.value, 'https://animelib.org/');
+  }
+});

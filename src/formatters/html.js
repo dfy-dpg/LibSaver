@@ -40,9 +40,16 @@ class HtmlFormatter extends BaseFormatter {
 
     // Обрабатываем обложки
     const coversStats = await this.processCovers();
+    if (window.setTotalCovers) {
+      window.setTotalCovers(coversStats.downloaded);
+    }
 
     // Обрабатываем главы
     await this.processChapters(filteredChapters);
+
+    if (window.setTotalChapters) {
+      window.setTotalChapters(filteredChapters.length);
+    }
 
     // Генерируем ZIP с картинками
     const imagesZipBlob = await this.zip.generateAsync({ type: 'blob' });
@@ -125,17 +132,13 @@ class HtmlFormatter extends BaseFormatter {
       }
 
       if (!ch.content) {
-        try {
-          const chapterData = await this.fetchChapterData(ch);
-          ch.content = chapterData.chapterContent;
-          ch.attachments = chapterData.attachments;
-        } catch (error) {
-          console.error('Ошибка загрузки контента главы ' + ch.displayTitle + ':', error);
-          if (this.options.addLog) {
-            this.options.addLog('Ошибка загрузка контента главы: ' + error.message, true);
-          }
+        const chapterData = await this.fetchChapterWithRetryPrompt(ch, i);
+        if (!chapterData) {
+          ch.htmlContent = '<div class="manga-placeholder">[Глава пропущена]</div>';
           continue;
         }
+        ch.content = chapterData.chapterContent;
+        ch.attachments = chapterData.attachments;
       }
 
       if (ch.content) {
@@ -152,7 +155,9 @@ class HtmlFormatter extends BaseFormatter {
             attachmentMap: attachmentMap,
             attachments: ch.attachments,
             imageFormat: this.options.imageFormat,
-            onImageDownloaded: () => {},
+            onImageDownloaded: () => {
+              window.incrementTotalImages?.();
+            },
             onImageFailed: () => {},
             getNextImageNumber: () => 'img_' + Math.random().toString(36).substr(2, 9),
             chapter: ch,
@@ -173,6 +178,10 @@ class HtmlFormatter extends BaseFormatter {
           }
         }
       }
+      this.options.updateProgress?.(i + 1, chapters.length);
+      this.options.updateChapterIndex?.(i + 1);
+      window.incrementTotalChapters?.();
+      this.options.recordChapterTime?.();
     }
   }
 
@@ -182,20 +191,20 @@ class HtmlFormatter extends BaseFormatter {
     const imageServer = this.options.imageServer || 'normal';
     const tabId = this.options.tabId;
     const slug = this.options.slug;
-    const chapterBranchOverrides = this.options.chapterBranchOverrides || {};
-    const translatorPriority = this.options.translatorPriority || [];
 
     // Если выбрано "Без картинок", пропускаем мангу
     if (imageQuality === 'NONE') {
       for (let i = 0; i < chapters.length; i++) {
         chapters[i].htmlContent = '<div class="manga-placeholder">[Картинки пропущены]</div>';
+        this.options.updateProgress?.(i + 1, chapters.length);
+        this.options.updateChapterIndex?.(i + 1);
+        window.incrementTotalChapters?.();
       }
       return { downloaded: 0, failed: 0 };
     }
 
     let totalImagesDownloaded = 0;
     let totalImagesFailed = 0;
-    let globalImageCounter = 1;
 
     for (let i = 0; i < chapters.length; i++) {
       const ch = chapters[i];
@@ -211,119 +220,72 @@ class HtmlFormatter extends BaseFormatter {
       addLog('[' + (i + 1) + '/' + chapters.length + '] ОБРАБОТКА: ' + ch.displayTitle + '...');
 
       // Определяем branch_id для текущей главы
-      let branchId = null;
-      let selectedTranslatorName = 'Неизвестный';
+      const { branchId, chapterId, selectedTranslatorName } = this.resolveChapterBranch(ch);
 
-      // Функция для получения имени переводчика из chapter.branches по branch_id
-      const getTranslatorNameFromBranches = (targetBranchId) => {
-        if (!ch.branches || !Array.isArray(ch.branches)) {
-          return 'Неизвестный';
-        }
-        const normalizedTargetId = targetBranchId === null ? 'null' : String(targetBranchId);
-        const branch = ch.branches.find(b => {
-          const branchBranchId = b.branch_id === null ? 'null' : String(b.branch_id);
-          return branchBranchId === normalizedTargetId;
-        });
-        if (branch && branch.teams && branch.teams.length > 0) {
-          return branch.teams[0].name || 'Неизвестный';
-        }
-        return 'Неизвестный';
-      };
-
-      if (chapterBranchOverrides[ch.id]) {
-        const translatorKey = chapterBranchOverrides[ch.id];
-        branchId = translatorKey.split('_')[0];
-        selectedTranslatorName = getTranslatorNameFromBranches(branchId);
-      } else if (translatorPriority.length > 0 && ch.branches && Array.isArray(ch.branches)) {
-        for (const translatorKey of translatorPriority) {
-          const priorityBranchId = translatorKey.split('_')[0];
-          const hasBranch = ch.branches.some(branch => {
-            const branchBranchId = branch.branch_id === null ? 'null' : String(branch.branch_id);
-            return branchBranchId === priorityBranchId;
-          });
-          if (hasBranch) {
-            branchId = priorityBranchId;
-            selectedTranslatorName = getTranslatorNameFromBranches(branchId);
-            break;
-          }
-        }
-      } else if (ch.branches && ch.branches.length > 0) {
-        branchId = ch.branches[0].branch_id;
-        selectedTranslatorName = getTranslatorNameFromBranches(branchId);
+      // Загружаем страницы главы через общий загрузчик с повтором/пропуском
+      const pagesResult = await this.loadMangaChapterPagesWithPrompt(tabId, chapterId, ch, slug, imageServer, branchId, selectedTranslatorName, i);
+      if (!pagesResult) {
+        ch.htmlContent = '<div class="manga-placeholder">[Не удалось загрузить главу]</div>';
+        continue;
       }
 
-      // Определяем правильный chapter_id для выбранного branch_id
-      let chapterId = ch.id;
-      if (branchId && ch.branches && Array.isArray(ch.branches)) {
-        const branchChapter = ch.branches.find(b => String(b.branch_id) === String(branchId));
-        if (branchChapter) {
-          chapterId = branchChapter.id;
-        }
+      if (!pagesResult.pages || pagesResult.pages.length === 0) {
+        addLog('В главе нет картинок', true);
+        ch.htmlContent = '<div class="manga-placeholder">[В главе нет картинок]</div>';
+        continue;
       }
 
-      // Загружаем страницы главы через loadMangaChapterPages
-      let pagesResult;
-      let shouldRetry = false;
+      // Генерируем HTML для манги
+      let mangaHtml = '<div class="manga-chapter">';
+      let chapterImageIndex = 0;
+      let pageIndex = 0;
 
-      do {
-        shouldRetry = false;
+      const takePage = this.pageLoader(pagesResult.pages.map(page => page.url || page), url => this.downloadAndResizeImage(url, imageQuality, this.options.imageFormat, 'картинка манги'));
+      while (pageIndex < pagesResult.pages.length) {
+        this.options.updateImageProgress?.(pageIndex, pagesResult.pages.length);
+        const page = pagesResult.pages[pageIndex];
+        const imgUrl = page.url || page; // Обработка если это объект или строка
         try {
-          pagesResult = await this.loadMangaChapterPages(tabId, chapterId, ch.volume, ch.number, slug, imageServer, branchId, selectedTranslatorName);
+          const imageResult = await takePage(pageIndex);
+          if (imageResult && imageResult.blob) {
+            const extension = this.getImageExtension(imageResult.blob, this.options.imageFormat, imgUrl);
+            const fileName = this.generatePageFilename(ch, chapterImageIndex, extension);
+            this.zip.file(fileName, imageResult.blob);
+            chapterImageIndex++;
 
-          if (!pagesResult.success) {
-            addLog('Ошибка загрузки страниц: ' + (pagesResult.error || 'Неизвестная ошибка'), true);
-            ch.htmlContent = '<div class="manga-placeholder">[Не удалось загрузить главу]</div>';
-            chapterImagesFailed++;
-            totalImagesFailed++;
+            // Добавляем тег img с data-zip-path
+            mangaHtml += '<img data-zip-path="' + fileName + '" alt="Страница ' + (chapterImageIndex) + '" loading="lazy" />';
+            chapterImagesDownloaded++;
+            totalImagesDownloaded++;
+            window.incrementTotalImages?.();
+            this.options.addFileSize?.(imageResult.blob.size);
+            pageIndex++;
             continue;
           }
-
-          if (!pagesResult.pages || pagesResult.pages.length === 0) {
-            addLog('В главе нет картинок', true);
-            ch.htmlContent = '<div class="manga-placeholder">[В главе нет картинок]</div>';
-            continue;
-          }
-
-          // Генерируем HTML для манги
-          let mangaHtml = '<div class="manga-chapter">';
-          let chapterImageIndex = 0;
-
-          const takePage = this.pageLoader(pagesResult.pages.map(page => page.url || page), url => this.downloadAndResizeImage(url, imageQuality, this.options.imageFormat, 'картинка манги'));
-          for (const [pageIndex, page] of pagesResult.pages.entries()) {
-            this.options.updateImageProgress?.(pageIndex, pagesResult.pages.length);
-            const imgUrl = page.url || page; // Обработка если это объект или строка
-            try {
-              const imageResult = await takePage(pageIndex);
-              if (imageResult && imageResult.blob) {
-                const extension = this.getImageExtension(imageResult.blob, this.options.imageFormat, imgUrl);
-                const fileName = this.generatePageFilename(ch, chapterImageIndex, extension);
-                this.zip.file(fileName, imageResult.blob);
-                chapterImageIndex++;
-
-                // Добавляем тег img с data-zip-path
-                mangaHtml += '<img data-zip-path="' + fileName + '" alt="Страница ' + (chapterImageIndex) + '" loading="lazy" />';
-                chapterImagesDownloaded++;
-                totalImagesDownloaded++;
-              }
-            } catch (error) {
-              console.error('Ошибка загрузки картинки манги:', error);
-              mangaHtml += '<div class="image-placeholder">[Не удалось загрузить картинку]</div>';
-              chapterImagesFailed++;
-              totalImagesFailed++;
-            }
-          }
-
-          mangaHtml += '</div>';
-          ch.htmlContent = mangaHtml;
-
+          throw new Error('Не удалось загрузить изображение');
         } catch (error) {
-          console.error('Ошибка загрузки главы манги:', error);
-          addLog('Ошибка загрузки главы: ' + error.message, true);
-          ch.htmlContent = '<div class="manga-placeholder">[Не удалось загрузить главу]</div>';
+          console.error('Ошибка загрузки картинки манги:', error);
+          if (this.options.onImageError) {
+            const errorResult = await this.options.onImageError(ch, error, i, imgUrl);
+            if (errorResult && errorResult.shouldRetry) {
+              addLog('Повторная попытка загрузки изображения...');
+              continue;
+            }
+            this.options.incrementSkippedImagesCount?.();
+          }
+          mangaHtml += '<div class="image-placeholder">[Не удалось загрузить картинку]</div>';
           chapterImagesFailed++;
           totalImagesFailed++;
+          pageIndex++;
         }
-      } while (shouldRetry);
+      }
+
+      mangaHtml += '</div>';
+      ch.htmlContent = mangaHtml;
+      this.options.updateProgress?.(i + 1, chapters.length);
+      this.options.updateChapterIndex?.(i + 1);
+      window.incrementTotalChapters?.();
+      this.options.recordChapterTime?.();
     }
 
     return { downloaded: totalImagesDownloaded, failed: totalImagesFailed };
@@ -375,41 +337,7 @@ class HtmlFormatter extends BaseFormatter {
 
     if (typeof node === 'string') {
       // Если есть attachments, встраиваем их в HTML перед парсингом
-      if (context.attachments && Array.isArray(context.attachments) && context.attachments.length > 0) {
-        const tempDiv = document.createElement('div');
-        tempDiv.innerHTML = node;
-
-        // Находим все элементы и вставляем картинки из attachments в правильные места
-        const existingImages = tempDiv.querySelectorAll('img');
-        if (existingImages.length === 0 && context.attachments.length > 0) {
-          // Если в HTML нет картинок, добавляем все attachments в конец
-          for (const attachment of context.attachments) {
-            const imgUrl = attachment.url;
-            if (imgUrl) {
-              const img = document.createElement('img');
-              img.src = imgUrl;
-              img.alt = attachment.name || 'Иллюстрация';
-              tempDiv.appendChild(img);
-            }
-          }
-        } else {
-          // Если есть img теги, заменяем пустые src на реальные URL из attachments
-          let attachmentIndex = 0;
-          for (const img of existingImages) {
-            const src = img.getAttribute('src');
-            if (!src || src === '' || src.startsWith('data:image')) {
-              if (attachmentIndex < context.attachments.length) {
-                const attachment = context.attachments[attachmentIndex];
-                img.src = attachment.url;
-                img.alt = attachment.name || 'Иллюстрация';
-                attachmentIndex++;
-              }
-            }
-          }
-        }
-
-        node = tempDiv.innerHTML;
-      }
+      node = this.prepareLegacyHtmlChapter(node, context.attachments);
 
       const parser = new DOMParser();
       const doc = parser.parseFromString(`<div>${node}</div>`, 'text/html');
@@ -1690,12 +1618,7 @@ class HtmlFormatter extends BaseFormatter {
             if (index < totalChapters - 1) chaptersToLoad.push(index + 1);
 
             chaptersToLoad.forEach(function(chapterIndex) {
-              const chapter = chapters[chapterIndex];
-              const images = chapter.querySelectorAll('img[data-zip-path]');
-              images.forEach(function(img) {
-                const zipPath = img.getAttribute('data-zip-path');
-                loadSingleImage(img, zipPath);
-              });
+              loadImagesIn(chapters[chapterIndex]);
             });
           }
         }
@@ -1752,11 +1675,20 @@ class HtmlFormatter extends BaseFormatter {
           }
         }
 
+        function loadImagesIn(container) {
+          if (!container) return;
+          container.querySelectorAll('img[data-zip-path]').forEach(function(img) {
+            const zipPath = img.getAttribute('data-zip-path');
+            if (zipPath) loadSingleImage(img, zipPath);
+          });
+        }
+
         // Открытие галереи обложек
         function openCoversModal() {
           const modal = document.getElementById('covers-modal');
           const gallery = document.getElementById('covers-gallery');
           modal.classList.add('open');
+          loadImagesIn(modal);
 
           // Инициализируем tippy для каждой обложки
           gallery.querySelectorAll('img').forEach(function(img) {
@@ -1770,7 +1702,9 @@ class HtmlFormatter extends BaseFormatter {
 
         // Открытие информации о произведении
         function openInfoModal() {
-          document.getElementById('info-modal').classList.add('open');
+          const modal = document.getElementById('info-modal');
+          modal.classList.add('open');
+          loadImagesIn(modal);
         }
 
         // Кнопки навигации

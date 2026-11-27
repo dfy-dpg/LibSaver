@@ -227,6 +227,7 @@ test('downloadAnime resolves each selected episode through Kodik, tags the MP4 a
     save: async (url, name, folder) => saved.push([url, name, folder])
   });
   assert.equal(result.filename, 'Пони');
+  assert.deepEqual(Array.from(result.completeChapters, c => ({ ...c })), [{ volume: '1', number: '1' }]);
   assert.deepEqual(saved, [['blob:video', 'Описание.txt', 'Пони'], ['https://cover/p.png', 'poster.png', 'Пони'], ['blob:video', 'Пони - S01E01.mp4', 'Пони']]);
   assert.ok((await ctx.blobs[0].text()).startsWith('Пони\r\n'), 'Описание.txt');
   const file = Buffer.from(await ctx.blobs.at(-1).arrayBuffer());

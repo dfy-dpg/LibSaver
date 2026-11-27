@@ -325,43 +325,12 @@ class EpubFormatter extends BaseFormatter {
       }
       
       let chapterContent, attachments;
-      let shouldRetry = false;
-
-      // Цикл для повторных попыток
-      do {
-        shouldRetry = false;
-        try {
-          const result = await this.fetchChapterData(ch);
-          chapterContent = result.chapterContent;
-          attachments = result.attachments;
-        } catch (error) {
-          // При ошибке загрузки главы - ставим на паузу и ждём решения пользователя
-          if (this.options.addLog) {
-            this.options.addLog(`Ошибка загрузки главы: ${error.message}`, true);
-          }
-
-          // Сохраняем информацию об ошибке для retry/skip
-          if (this.options.onChapterError) {
-            const errorResult = await this.options.onChapterError(ch, error, i);
-            if (errorResult && errorResult.shouldRetry) {
-              this.options.addLog(`Повторная попытка загрузки главы...`);
-              shouldRetry = true;
-              continue;
-            } else {
-              // Если пользователь выбрал skip - продолжаем к следующей главе
-              break;
-            }
-          } else {
-            // Если нет обработчика ошибок - выбрасываем исключение как раньше
-            throw error;
-          }
-        }
-      } while (shouldRetry);
-
-      // Если после retry всё равно не удалось загрузить - пропускаем главу
-      if (!chapterContent) {
+      const chapterData = await this.fetchChapterWithRetryPrompt(ch, i);
+      if (!chapterData) {
         continue;
       }
+      chapterContent = chapterData.chapterContent;
+      attachments = chapterData.attachments;
 
       // Проверяем на старый формат (только для ранобэ)
       if (this.isRanobe && typeof chapterContent === 'string') {
@@ -448,8 +417,29 @@ class EpubFormatter extends BaseFormatter {
     const chapterBranchOverrides = this.options.chapterBranchOverrides || {};
     const translatorPriority = this.options.translatorPriority || [];
 
-    // Если выбрано "Без картинок", пропускаем мангу
+    // Если выбрано "Без картинок", создаём главы-заглушки, чтобы валидный EPUB не оставался без глав
     if (imageQuality === 'NONE') {
+      const noHeaders = this.options.settings?.tocFormat === 'no_headers';
+      for (let i = 0; i < chapters.length; i++) {
+        const ch = chapters[i];
+        const fileName = `chapter_${i + 1}.xhtml`;
+        const fullHtml = `<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+    <title>${this.escapeXml(ch.displayTitle)}</title>
+    <link rel="stylesheet" type="text/css" href="styles.css"/>
+</head>
+<body>
+    ${noHeaders ? '' : `<h1>${this.escapeXml(ch.displayTitle)}</h1>`}
+    <div class="manga-chapter"><div class="manga-placeholder">[Картинки пропущены]</div></div>
+</body>
+</html>`;
+        oebps.file(fileName, fullHtml);
+        chapterFiles.push({ title: ch.displayTitle, file: fileName });
+        this.options.updateProgress?.(i + 1, chapters.length);
+        this.options.updateChapterIndex?.(i + 1);
+        window.incrementTotalChapters?.();
+      }
       return { downloaded: 0, failed: 0 };
     }
 
@@ -470,96 +460,12 @@ class EpubFormatter extends BaseFormatter {
       addLog(`[${i + 1}/${chapters.length}] ЗАГРУЗКА: ${ch.displayTitle}...`);
 
       // Определяем branch_id для текущей главы
-      let branchId = null;
-      let selectedTranslatorName = 'Неизвестный';
-
-      // Функция для получения имени переводчика из chapter.branches по branch_id
-      const getTranslatorNameFromBranches = (targetBranchId) => {
-        if (!ch.branches || !Array.isArray(ch.branches)) {
-          return 'Неизвестный';
-        }
-        const normalizedTargetId = targetBranchId === null ? 'null' : String(targetBranchId);
-        const branch = ch.branches.find(b => {
-          const branchBranchId = b.branch_id === null ? 'null' : String(b.branch_id);
-          return branchBranchId === normalizedTargetId;
-        });
-        if (branch && branch.teams && branch.teams.length > 0) {
-          return branch.teams[0].name || 'Неизвестный';
-        }
-        return 'Неизвестный';
-      };
-
-      if (chapterBranchOverrides[ch.id]) {
-        const translatorKey = chapterBranchOverrides[ch.id];
-        branchId = translatorKey.split('_')[0];
-        selectedTranslatorName = getTranslatorNameFromBranches(branchId);
-      } else if (translatorPriority.length > 0 && ch.branches && Array.isArray(ch.branches)) {
-        for (const translatorKey of translatorPriority) {
-          const priorityBranchId = translatorKey.split('_')[0];
-          const hasBranch = ch.branches.some(branch => {
-            const branchBranchId = branch.branch_id === null ? 'null' : String(branch.branch_id);
-            return branchBranchId === priorityBranchId;
-          });
-          if (hasBranch) {
-            branchId = priorityBranchId;
-            selectedTranslatorName = getTranslatorNameFromBranches(branchId);
-            break;
-          }
-        }
-      } else if (ch.branches && ch.branches.length > 0) {
-        branchId = ch.branches[0].branch_id;
-        selectedTranslatorName = getTranslatorNameFromBranches(branchId);
-      }
-
-      // Определяем правильный chapter_id для выбранного branch_id
-      let chapterId = ch.id;
-      if (branchId && ch.branches && Array.isArray(ch.branches)) {
-        const branchChapter = ch.branches.find(b => String(b.branch_id) === String(branchId));
-        if (branchChapter) {
-          chapterId = branchChapter.id;
-        }
-      }
+      const { branchId, chapterId, selectedTranslatorName } = this.resolveChapterBranch(ch);
 
       // Загружаем страницы главы
-      let pagesResult;
-      let shouldRetry = false;
-
-      do {
-        shouldRetry = false;
-        try {
-          pagesResult = await this.loadMangaChapterPages(tabId, chapterId, ch.volume, ch.number, slug, imageServer, branchId, selectedTranslatorName);
-
-          // Логируем переводчик если включен debugMode
-          if (pagesResult.success && pagesResult.translatorInfo && this.options.debug && this.options.onTranslatorSelected) {
-            const tempChapter = { volume: ch.volume, number: ch.number };
-            this.options.onTranslatorSelected(
-              tempChapter,
-              selectedTranslatorName,
-              branchId,
-              pagesResult.translatorInfo.downloadedTranslatorName,
-              pagesResult.translatorInfo.downloadedBranchId
-            );
-          }
-        } catch (error) {
-          addLog(`Ошибка загрузки страниц: ${error.message}`, true);
-
-          if (this.options.onChapterError) {
-            const errorResult = await this.options.onChapterError(ch, error, i);
-            if (errorResult && errorResult.shouldRetry) {
-              addLog(`Повторная попытка загрузки главы...`);
-              shouldRetry = true;
-              continue;
-            } else {
-              break;
-            }
-          } else {
-            break;
-          }
-        }
-      } while (shouldRetry);
-
-      if (!pagesResult || !pagesResult.success) {
-        addLog(`Пропуск главы: ${pagesResult?.error || 'Unknown error'}`, true);
+      const pagesResult = await this.loadMangaChapterPagesWithPrompt(tabId, chapterId, ch, slug, imageServer, branchId, selectedTranslatorName, i);
+      if (!pagesResult) {
+        addLog(`Пропуск главы: ${ch.displayTitle}`, true);
         continue;
       }
 
@@ -688,41 +594,7 @@ ${chapterHtml}
 
     if (typeof node === 'string') {
       // Если есть attachments, встраиваем их в HTML перед парсингом
-      if (context.attachments && Array.isArray(context.attachments) && context.attachments.length > 0) {
-        const tempDiv = document.createElement('div');
-        tempDiv.innerHTML = node;
-
-        // Находим все элементы и вставляем картинки из attachments в правильные места
-        const existingImages = tempDiv.querySelectorAll('img');
-        if (existingImages.length === 0 && context.attachments.length > 0) {
-          // Если в HTML нет картинок, добавляем все attachments в конец
-          for (const attachment of context.attachments) {
-            const imgUrl = attachment.url;
-            if (imgUrl) {
-              const img = document.createElement('img');
-              img.src = imgUrl;
-              img.alt = attachment.name || 'Иллюстрация';
-              tempDiv.appendChild(img);
-            }
-          }
-        } else {
-          // Если есть img теги, заменяем пустые src на реальные URL из attachments
-          let attachmentIndex = 0;
-          for (const img of existingImages) {
-            const src = img.getAttribute('src');
-            if (!src || src === '' || src.startsWith('data:image')) {
-              if (attachmentIndex < context.attachments.length) {
-                const attachment = context.attachments[attachmentIndex];
-                img.src = attachment.url;
-                img.alt = attachment.name || 'Иллюстрация';
-                attachmentIndex++;
-              }
-            }
-          }
-        }
-
-        node = tempDiv.innerHTML;
-      }
+      node = this.prepareLegacyHtmlChapter(node, context.attachments);
 
       const parser = new DOMParser();
       const doc = parser.parseFromString(`<div>${node}</div>`, 'text/html');

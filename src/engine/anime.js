@@ -394,6 +394,7 @@ async function downloadAnime(snapshot, hooks) {
 
   await saveTitleExtras(snapshot, folder, hooks);
   let saved = 0;
+  const completeChapters = [];
   hooks.progress(0, episodes.length, 0);
   const meter = createVideoMeter(episodes.length);
   for (const [index, episode] of episodes.entries()) {
@@ -429,6 +430,7 @@ async function downloadAnime(snapshot, hooks) {
         setTimeout(() => URL.revokeObjectURL(url), 60000); // загрузчик браузера читает blob уже после download()
       }
       saved++;
+      completeChapters.push({ volume: episode.volume, number: episode.number });
       hooks.log(`${label} - ${player.team?.name || 'без команды'}, ${video.quality}p, ${(file.size / 1048576).toFixed(0)} МБ: сохранена`);
     } catch (e) {
       if (e.canceled) throw e;
@@ -440,5 +442,5 @@ async function downloadAnime(snapshot, hooks) {
   if (!saved) throw new Error('Ни одна серия не скачана: подробности в журнале');
   hooks.progress(saved, episodes.length, 0); // меньше выбранного - «Готово с пропусками» в списке загрузок
   hooks.log(`Готово: ${saved} из ${episodes.length} серий`);
-  return { filename: folder };
+  return { filename: folder, completeChapters };
 }
