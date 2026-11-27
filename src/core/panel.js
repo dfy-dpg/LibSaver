@@ -17,6 +17,11 @@ const PANEL_GROUPS = [
 // Подписи значений - как в settings.html
 const IMAGE_QUALITY_LABELS = { NONE: 'Без картинок', ORIGINAL: 'Без сжатия', '2K': '1600px', QHD: '1440px', FHD: '1080px', HD: '720px', qHD: '540px', SD: '480px' };
 const VIDEO_QUALITY_LABELS = { max: 'Наилучшее', 1080: '1080p', 720: '720p', 480: '480p', 360: '360p' };
+const VIDEO_PLAYER_OPTIONS = [
+  { value: 'animelib', label: 'AnimeLIB' },
+  { value: 'kodik', label: 'Kodik' }
+];
+const VIDEO_PLAYER_LABELS = { animelib: 'AnimeLIB', kodik: 'Kodik' };
 const TOC_FORMAT_LABELS = {
   format1: 'Том X Глава Y Название', format2: 'Том X Глава Y - Название', format3: 'Том X - Глава Y - Название', format4: 'Том X / Глава Y / Название',
   default: 'Том X. Глава Y. Название', no_headers: 'Без заголовков', custom: 'Пользовательский формат'
@@ -78,7 +83,7 @@ function sectionSubtitle(id, settings, counts) {
     case 'images': return IMAGE_QUALITY_LABELS[settings.imageQuality || 'ORIGINAL'] ?? '';
     case 'toc': return TOC_FORMAT_LABELS[settings.tocFormat || 'default'] ?? '';
     case 'formats': return settings.format?.toUpperCase() ?? '';
-    case 'video': return VIDEO_QUALITY_LABELS[settings.animeQuality || 'max'] ?? '';
+    case 'video': return [VIDEO_PLAYER_LABELS[settings.animePlayer || 'animelib'], VIDEO_QUALITY_LABELS[settings.animeQuality || 'max']].filter(Boolean).join(' · ');
     default: return '';
   }
 }
@@ -88,8 +93,14 @@ function sectionSubtitle(id, settings, counts) {
 function startPanel() {
   const params = new URLSearchParams(location.search);
   const $ = id => document.getElementById(id);
-  const [titleEl, backButton, loadingEl, errorEl, mainEl, menuEl, framesEl, footEl, statusEl, formatSelect, downloadButton] =
-    ['title', 'back', 'loading', 'error', 'main', 'menu', 'frames', 'foot', 'status', 'format', 'download'].map($);
+  const [titleEl, backButton, loadingEl, errorEl, mainEl, menuEl, framesEl, footEl, statusEl, formatSelect, playerSelect, downloadButton] =
+    ['title', 'back', 'loading', 'error', 'main', 'menu', 'frames', 'foot', 'status', 'format', 'anime-player', 'download'].map($);
+  const fillSelect = (select, options) => select.replaceChildren(...options.map(({ value, label }) => {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = label;
+    return option;
+  }));
 
   // Вкладка, адрес и origin страницы - от фона (whoami), не из параметров адреса
   let embedder = null;
@@ -227,7 +238,7 @@ function startPanel() {
     const formatKey = formatKeyFor(info.siteType);
     const [{ titleData }, values] = await Promise.all([
       getTitleStore(['titleData'], slug),
-      chrome.storage.local.get(['metadataFields', 'imageQuality', 'tocFormat', 'animeQuality', formatKey])
+      chrome.storage.local.get(['metadataFields', 'imageQuality', 'tocFormat', 'animeQuality', 'animePlayer', formatKey])
     ]);
     if (ticket !== refreshTicket) return; // пришёл более свежий ответ
     const title = titleData[slug];
@@ -236,6 +247,9 @@ function startPanel() {
     headerTitle = title?.metadata?.titleRu || info.title;
     format = formatOptionsFor(info.siteType).some(option => option.value === values[formatKey]) ? values[formatKey] : defaultFormatFor(info.siteType);
     formatSelect.value = format;
+    if (info.siteType === 'anime') {
+      playerSelect.value = VIDEO_PLAYER_OPTIONS.some(option => option.value === values.animePlayer) ? values.animePlayer : 'animelib';
+    }
     downloadButton.textContent = counts.selected > 0 ? downloadLabel(counts.selected, info.siteType) : 'Скачать';
     downloadButton.disabled = busy || counts.selected === 0;
     update();
@@ -271,12 +285,10 @@ function startPanel() {
     try {
       info = await loadQuickTitle({ tabId: embedder.tabId, url: embedder.url, force, onProgress: done => { if (progress) progress.value = done; } });
       slug = info.slug;
-      formatSelect.replaceChildren(...formatOptionsFor(info.siteType).map(({ value, label }) => {
-        const option = document.createElement('option');
-        option.value = value;
-        option.textContent = label;
-        return option;
-      }));
+      fillSelect(formatSelect, formatOptionsFor(info.siteType));
+      const isAnime = info.siteType === 'anime';
+      if (isAnime) fillSelect(playerSelect, VIDEO_PLAYER_OPTIONS);
+      playerSelect.classList.toggle('hidden', !isAnime);
       await refresh();
     } catch (error) {
       console.error('[LibSaver] panel', error);
@@ -293,13 +305,16 @@ function startPanel() {
     show('main');
     update();
     chrome.storage.onChanged.addListener((changes, area) => {
-      if (area === 'local' && ['titleData:' + slug, 'metadataFields', 'imageQuality', 'tocFormat', 'animeQuality', formatKeyFor(info.siteType)].some(key => key in changes)) refresh().catch(error => console.error('[LibSaver] panel', error));
+      if (area === 'local' && ['titleData:' + slug, 'metadataFields', 'imageQuality', 'tocFormat', 'animeQuality', 'animePlayer', formatKeyFor(info.siteType)].some(key => key in changes)) refresh().catch(error => console.error('[LibSaver] panel', error));
     });
     watchQueue();
   }
 
   formatSelect.addEventListener('change', () => {
     if (info) chrome.storage.local.set({ [formatKeyFor(info.siteType)]: formatSelect.value });
+  });
+  playerSelect.addEventListener('change', () => {
+    if (info?.siteType === 'anime') chrome.storage.local.set({ animePlayer: playerSelect.value });
   });
   downloadButton.addEventListener('click', async () => {
     if (!embedder || single || !info || busy) return;

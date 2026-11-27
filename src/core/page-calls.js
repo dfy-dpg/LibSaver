@@ -172,13 +172,17 @@ const PAGE_CALLS = {
       }
     };
   },
-  // AnimeLIB: GET к API сайта из его страницы (Referer ставит браузер, без него API отвечает 403). Только пути /api/...
+  // AnimeLIB: GET к API сайта из его страницы (с Site-Id и Authorization, если пользователь вошёл на сайте — для плеера Animelib). Только пути /api/...
   animeApi: async (path) => {
     if (typeof path !== 'string' || !path.startsWith('/api/')) return { success: false, error: 'Недопустимый запрос' };
     try {
-      const response = await fetch('https://hapi.hentaicdn.org' + path, { headers: { 'Site-Id': '5' } });
-      if (!response.ok) return { success: false, error: `HTTP ${response.status}` };
-      return { success: true, data: (await response.json()).data };
+      const config = (typeof libsaverSiteConfig === 'function' && libsaverSiteConfig(window.location.href)) || { siteId: '5', referer: 'https://animelib.org/' };
+      const headers = typeof libsaverApiHeaders === 'function' ? libsaverApiHeaders(config) : { 'Site-Id': '5' };
+      delete headers['Content-Type'];
+      const hasAuth = Boolean(headers.Authorization);
+      const response = await fetch('https://hapi.hentaicdn.org' + path, { headers });
+      if (!response.ok) return { success: false, error: `HTTP ${response.status}`, hasAuth };
+      return { success: true, data: (await response.json()).data, hasAuth };
     } catch (e) {
       return { success: false, error: e.toString() };
     }

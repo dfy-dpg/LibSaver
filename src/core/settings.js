@@ -285,6 +285,7 @@ function applySettingsToUI(settings) {
   document.getElementById('update-notifications').checked = settings.updateNotifications ?? true;
   document.getElementById('generate-comicinfo').checked = settings.generateComicInfo !== false;
   document.getElementById('same-width').checked = settings.sameWidth === true;
+  document.getElementById('anime-player').value = ['animelib', 'kodik'].includes(settings.animePlayer) ? settings.animePlayer : 'animelib';
   document.getElementById('anime-quality').value = settings.animeQuality || 'max';
   document.getElementById('anime-save-info').checked = settings.animeSaveInfo !== false;
   document.getElementById('anime-save-text').checked = settings.animeSaveText !== false;
@@ -622,6 +623,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     'updateNotifications',
     'generateComicInfo',
     'sameWidth',
+    'animePlayer',
     'animeQuality',
     'animeSaveInfo',
     'animeSaveText',
@@ -844,7 +846,7 @@ const SETTING_KEYS_BY_GROUP = {
   cbz: ['generateComicInfo'],
   pdf: ['pdfFont', 'pdfFontSize', 'pdfPageSize', 'pdfLineSpacing', 'pdfParagraphSpacing', 'pdfImageFormat', 'pdfJpegQuality'],
   txt: ['txtImageMarker', 'textOnly'],
-  video: ['animeQuality', 'animeSaveInfo', 'animeSaveText', 'animeSavePoster'],
+  video: ['animePlayer', 'animeQuality', 'animeSaveInfo', 'animeSaveText', 'animeSavePoster'],
   storage: ['cleanupOnTitleChange', 'cleanupOldTitles'],
   files: ['splitChapters']
 };
@@ -906,6 +908,7 @@ async function saveSettings() {
     updateNotifications: document.getElementById('update-notifications').checked,
     generateComicInfo: document.getElementById('generate-comicinfo').checked,
     sameWidth: document.getElementById('same-width').checked,
+    animePlayer: document.getElementById('anime-player').value,
     animeQuality: document.getElementById('anime-quality').value,
     animeSaveInfo: document.getElementById('anime-save-info').checked,
     animeSaveText: document.getElementById('anime-save-text').checked,
@@ -1008,6 +1011,7 @@ const DEFAULT_SETTINGS_BY_GROUP = {
     'pdf-jpeg-quality': 1.0
   },
   video: {
+    'anime-player': 'animelib',
     'anime-quality': 'max',
     'anime-save-info': true,
     'anime-save-text': true,
@@ -1088,6 +1092,7 @@ function resetGroupSettings(group) {
         element.value = String(value);
       }
     }
+    document.getElementById('pdf-jpeg-quality-value').textContent = defaults['pdf-jpeg-quality'];
 
     // Обновляем видимость полей после сброса
     updatePdfJpegQualityFieldVisibility();
@@ -1144,6 +1149,7 @@ function resetGroupSettings(group) {
         input.disabled = false;
       }
     });
+    updateSiteMenuLinksVisibility();
   } else {
     // Сброс обычных настроек (images, cbz)
     for (const [key, value] of Object.entries(defaults)) {
@@ -1197,88 +1203,8 @@ function resetGroupSettings(group) {
 }
 
 // Сброс настроек к значениям по умолчанию
-document.getElementById('btn-reset').addEventListener('click', async () => {
-  const defaultSettings = {
-    coverQuality: 'ORIGINAL',
-    imageQuality: 'ORIGINAL',
-    resizeMethod: 'MIN_SIDE',
-    adaptiveRatio: 3,
-    enableMetadataEditor: true,
-    enableCoverEditor: true,
-    enableChaptersEditor: true,
-    disableToc: false,
-    enableSiteMenu: true,
-    useCustomSiteLinks: true,
-    enableMirrorSearch: true,
-    customSiteLinks: {
-      mangalib: 'https://mangalib.me',
-      hentailib: 'https://hentailib.me',
-      shlib: 'https://v2.shlib.life',
-      ranobelib: 'https://ranobelib.me',
-      animelib: 'https://v5.animelib.org'
-    },
-    debugLogging: false,
-    updateNotifications: true,
-    tocFormat: 'default',
-    customTocFormat: '~ [Том {vol}] ~ [Глава {num}] ~ [{name}] ~',
-    hideChapterName: false,
-    hideVolumeNumber: false,
-    pdfImageFormat: 'original-png',
-    pdfJpegQuality: 1.0,
-    initialChapters: 100,
-    loadMoreChapters: 100,
-    splitChapters: 0
-  };
-
-  // Сбрасываем тексты option'ов к оригинальным
-  const tocSelect = document.getElementById('toc-format');
-  const options = tocSelect.querySelectorAll('option');
-  options.forEach(option => {
-    option.style.display = '';
-    const originalText = option.getAttribute('data-original-text');
-    if (originalText) {
-      option.textContent = originalText;
-    }
-  });
-
-  // Применяем дефолтные настройки к UI (но не сохраняем в storage)
-  applySettingsToUI(defaultSettings);
-
-  // Сбрасываем порядок сайтов и включаем все сайты
-  chrome.storage.local.remove('siteMenuOrder');
-  chrome.storage.local.remove('disabledSites');
-  resetSiteMenuOrder();
-
-  // Сбрасываем состояние кнопок
-  document.querySelectorAll('.site-menu-field').forEach(field => {
-    field.classList.remove('disabled');
-    const icon = field.querySelector('.site-menu-toggle i');
-    const input = field.querySelector('input');
-    if (icon) {
-      icon.className = 'fa-solid fa-power-off';
-    }
-    if (input) {
-      input.disabled = false;
-    }
-  });
-
-  // Применяем шрифт к select после полного сброса
-  const fontSelect = document.getElementById('pdf-font');
-  if (fontSelect) {
-    const selectedOption = fontSelect.options[fontSelect.selectedIndex];
-    if (selectedOption) {
-      const fontName = selectedOption.textContent;
-      fontSelect.style.fontFamily = fontName;
-    }
-  }
-
-  // Обновляем видимость полей после сброса
-  updateTocFormatFields();
-  updateResizeMethodVisibility();
-  updateJpegQualityFieldVisibility();
-  updatePdfJpegQualityFieldVisibility();
-  updateTocOptionTexts();
-
+document.getElementById('btn-reset').addEventListener('click', () => {
+  Object.keys(DEFAULT_SETTINGS_BY_GROUP).forEach(resetGroupSettings);
   tocCommitted = true;
   notifyChanged(); // значения сброшены кодом, событий input нет
 });

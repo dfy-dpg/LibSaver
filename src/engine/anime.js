@@ -20,18 +20,120 @@ function decodeKodikLink(encoded) {
   }));
 }
 
-// Наибольшее качество не выше limit ('max' - любое); если все выше - наименьшее из имеющихся
-function pickKodikQuality(links, limit) {
-  const qualities = Object.keys(links || {}).map(Number).filter(q => q > 0 && links[q]?.[0]?.src).sort((a, b) => b - a);
+const DEFAULT_ANIME_VIDEO_SERVERS = [
+  { id: 'main', url: 'https://video1.cdnlibs.org/.аs/' },
+  { id: 'secondary_1', url: 'https://video2.cdnlibs.org/' },
+  { id: 'secondary_2', url: 'https://video1.imglib.info/' }
+];
+const SAFE_ANIME_ASSET_HOST = /(^|\.)(cdnlibs\.org|imglib\.info|animelib\.org|anilib\.me|hentaicdn\.org)$/;
+
+// Наибольшее качество из списка чисел не выше limit ('max' - любое); если все выше - наименьшее из имеющихся
+function selectQualityNumber(available, limit) {
+  const qualities = available.map(Number).filter(q => q > 0).sort((a, b) => b - a);
   if (!qualities.length) return null;
   const max = Number(limit) || Infinity;
   return qualities.find(q => q <= max) ?? qualities[qualities.length - 1];
 }
 
-// Kodik выбранной команды, иначе первый Kodik серии
-function pickAnimePlayer(players, teamId) {
-  const kodik = (players || []).filter(player => player.player === 'Kodik' && player.src);
-  return kodik.find(player => String(player.team?.id) === String(teamId)) || kodik[0] || null;
+function pickKodikQuality(links, limit) {
+  return selectQualityNumber(Object.keys(links || {}).filter(q => links[q]?.[0]?.src), limit);
+}
+
+function isLocalVideoHost(hostname) {
+  return /^(localhost|127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|0\.)/.test(hostname) || hostname.endsWith('.local') || hostname.includes(':');
+}
+
+function animelibAssetUrl(href, base, extraHosts) {
+  if (typeof href !== 'string' || !href) throw new Error('AnimeLIB: пустая ссылка на файл');
+  const raw = href.startsWith('//') ? `https:${href}` : href;
+  let url;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
+    url = new URL(raw);
+  } else {
+    const normalizedBase = (base || DEFAULT_ANIME_VIDEO_SERVERS[0].url).replace(/\/+$/, '') + '/';
+    url = new URL(raw.replace(/^\/+/, ''), normalizedBase);
+  }
+  if (url.protocol !== 'https:') throw new Error('AnimeLIB: ссылка не https');
+  if (url.username || url.password || isLocalVideoHost(url.hostname)) {
+    throw new Error(`AnimeLIB: недопустимый адрес (${url.host})`);
+  }
+  if (!SAFE_ANIME_ASSET_HOST.test(url.hostname) && !extraHosts?.has(url.hostname)) {
+    throw new Error(`AnimeLIB: чужой адрес видео (${url.host})`);
+  }
+  return url.href;
+}
+
+const isKodikPlayer = player => player?.player === 'Kodik' && Boolean(player.src);
+const isAnimelibPlayer = player => player?.player === 'Animelib'
+  && Array.isArray(player.video?.quality)
+  && player.video.quality.some(item => item?.href && Number(item.quality) > 0);
+
+function pickAnimelibQuality(items, limit) {
+  const valid = (items || []).filter(item => item?.href && Number(item.quality) > 0);
+  const picked = selectQualityNumber(valid.map(item => item.quality), limit);
+  if (!picked) return null;
+  const matching = valid.filter(item => Number(item.quality) === picked).sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+  return matching[0] || null;
+}
+
+function resolveAnimelib(player, qualityLimit, servers = DEFAULT_ANIME_VIDEO_SERVERS) {
+  const chosen = pickAnimelibQuality(player?.video?.quality, qualityLimit);
+  if (!chosen) throw new Error('AnimeLIB: нет доступного качества');
+  const list = Array.isArray(servers) && servers.length ? servers : DEFAULT_ANIME_VIDEO_SERVERS;
+  const server = list.find(s => s?.id === player.video_domain && s.url) || list.find(s => s?.id === 'main' && s.url) || list[0];
+  const extraHosts = new Set(list.map(s => { try { return new URL(s.url).hostname; } catch { return ''; } }).filter(Boolean));
+  const url = animelibAssetUrl(chosen.href, server?.url, extraHosts);
+  const subtitles = (Array.isArray(player.subtitles) ? player.subtitles : []).flatMap(sub => {
+    if (!sub?.src) return [];
+    try {
+      const safeFormat = String(sub.format || '').toLowerCase().match(/^(ass|vtt|srt|ssa)$/)?.[1]
+        || sub.src.match(/\.(ass|vtt|srt|ssa)(?=$|\?)/i)?.[1]?.toLowerCase()
+        || 'ass';
+      return [{ format: safeFormat, url: animelibAssetUrl(sub.src, undefined, extraHosts) }];
+    } catch {
+      return [];
+    }
+  });
+  return { url, quality: Number(chosen.quality), subtitles };
+}
+
+async function saveEpisodeSubtitles(subtitles, baseName, folder, hooks, stop) {
+  if (!Array.isArray(subtitles) || !subtitles.length) return 0;
+  let count = 0;
+  for (const [i, sub] of subtitles.entries()) {
+    try {
+      stop();
+      const response = await fetch(sub.url, { credentials: 'omit' });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const suffix = subtitles.length > 1 ? `.${i + 1}.${sub.format}` : `.${sub.format}`;
+      try {
+        await hooks.save(url, `${baseName}${suffix}`, folder);
+        count++;
+      } finally {
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+      }
+    } catch (e) {
+      if (e.canceled) throw e;
+      hooks.log(`${baseName}: не удалось скачать субтитры (${e.message})`, true);
+    }
+  }
+  return count;
+}
+
+// Плеер выбранной команды по предпочтению ('animelib' с запасом Kodik той же команды | 'kodik'), иначе первый доступный серии
+function pickAnimePlayer(players, teamId, preferred = 'kodik') {
+  const list = players || [];
+  const sameTeam = player => teamId != null && String(player.team?.id) === String(teamId);
+  if (preferred === 'animelib') {
+    return list.find(p => isAnimelibPlayer(p) && sameTeam(p))
+      || list.find(p => isKodikPlayer(p) && sameTeam(p))
+      || list.find(isAnimelibPlayer)
+      || list.find(isKodikPlayer)
+      || null;
+  }
+  return list.find(p => isKodikPlayer(p) && sameTeam(p)) || list.find(isKodikPlayer) || null;
 }
 
 // Расширению открыты все сайты (<all_urls>), а адрес плеера приходит из API AnimeLIB: запросы - только по https к хостам Kodik, без cookie
@@ -388,12 +490,15 @@ async function downloadAnime(snapshot, hooks) {
   const episodes = (data.chapters || []).filter(ch => (!ids || ids.has(ch.id)) && !seen.has(ch.id) && seen.add(ch.id));
   if (!episodes.length) throw new Error('Не выбрано ни одной серии');
   const folder = snapshot.title || data.slug;
+  const preferredPlayer = snapshot.stored?.animePlayer === 'kodik' ? 'kodik' : 'animelib';
   const quality = snapshot.stored?.animeQuality || 'max';
   const withInfo = snapshot.stored?.animeSaveInfo !== false;
   const stop = () => { if (hooks.isCanceled()) throw canceledError(); };
 
   await saveTitleExtras(snapshot, folder, hooks);
   let saved = 0;
+  let warnedAuth = false;
+  let videoServers = null;
   const completeChapters = [];
   hooks.progress(0, episodes.length, 0);
   const meter = createVideoMeter(episodes.length);
@@ -406,9 +511,36 @@ async function downloadAnime(snapshot, hooks) {
       stop();
       // Озвучка, выбранная для серии в редакторе глав (ключ «branch_team», у аниме branch - id команды), важнее выбранной при загрузке тайтла
       const override = snapshot.titleExtras?.chapterBranchOverrides?.[episode.id];
-      const player = pickAnimePlayer(details.data.players, override ? override.split('_')[0] : episode.branchId);
-      if (!player) throw new Error('нет плеера Kodik');
-      const video = await resolveKodik(player.src, quality);
+      const teamId = override ? override.split('_')[0] : episode.branchId;
+      const players = details.data?.players || [];
+      const player = pickAnimePlayer(players, teamId, preferredPlayer);
+      if (preferredPlayer === 'animelib' && !isAnimelibPlayer(player)) {
+        if (details.hasAuth === false && !players.some(isAnimelibPlayer) && !warnedAuth) {
+          warnedAuth = true;
+          hooks.log(
+            `Плеер AnimeLIB доступен только после входа в аккаунт на сайте — войдите на AnimeLIB и обновите вкладку${player ? ' (пока скачиваю через Kodik)' : ''}`,
+            !player
+          );
+        }
+        if (!player) {
+          throw new Error(details.hasAuth === false ? 'войдите в аккаунт AnimeLIB на сайте и обновите вкладку' : 'нет плеера AnimeLIB и Kodik');
+        }
+      } else if (!player) {
+        throw new Error('нет плеера Kodik');
+      }
+      if (isAnimelibPlayer(player) && videoServers === null) {
+        try {
+          const constants = await pageCall('animelib', 'animeApi', ['/api/constants?fields[]=videoServers'], data.tabId);
+          videoServers = Array.isArray(constants?.data?.videoServers) && constants.data.videoServers.length
+            ? constants.data.videoServers
+            : DEFAULT_ANIME_VIDEO_SERVERS;
+        } catch {
+          videoServers = DEFAULT_ANIME_VIDEO_SERVERS;
+        }
+      }
+      const video = isAnimelibPlayer(player)
+        ? resolveAnimelib(player, quality, videoServers)
+        : await resolveKodik(player.src, quality);
       stop();
       let file = await fetchVideo(video.url, (done, size) => {
         hooks.progress(index, episodes.length, size ? done / size : 0);
@@ -423,15 +555,19 @@ async function downloadAnime(snapshot, hooks) {
           hooks.log(`${label}: описание в файл не записано (${e.message}), серия сохранена без него`, true);
         }
       }
+      const baseName = `${folder} - S${pad2(episode.volume)}E${pad2(episode.number)}`;
       const url = URL.createObjectURL(file);
       try {
-        await hooks.save(url, `${folder} - S${pad2(episode.volume)}E${pad2(episode.number)}.mp4`, folder);
+        await hooks.save(url, `${baseName}.mp4`, folder);
       } finally {
         setTimeout(() => URL.revokeObjectURL(url), 60000); // загрузчик браузера читает blob уже после download()
       }
+      const subsSaved = await saveEpisodeSubtitles(video.subtitles, baseName, folder, hooks, stop);
       saved++;
       completeChapters.push({ volume: episode.volume, number: episode.number });
-      hooks.log(`${label} - ${player.team?.name || 'без команды'}, ${video.quality}p, ${(file.size / 1048576).toFixed(0)} МБ: сохранена`);
+      const playerTag = isAnimelibPlayer(player) ? 'AnimeLIB' : 'Kodik';
+      const subsTag = subsSaved ? `, субтитры (${subsSaved})` : '';
+      hooks.log(`${label} - ${player.team?.name || 'без команды'} [${playerTag}], ${video.quality}p, ${(file.size / 1048576).toFixed(0)} МБ${subsTag}: сохранена`);
     } catch (e) {
       if (e.canceled) throw e;
       hooks.log(`${label}: пропущена (${e.message})`, true);

@@ -45,16 +45,27 @@ test('quality: the best not above the limit, otherwise the lowest there is', () 
   assert.equal(ctx.pickKodikQuality({}, 'max'), null);
 });
 
-test('player: Kodik of the chosen team, otherwise the first Kodik; other players are ignored', () => {
+test('player: selects by preferred player with team priority and safe Kodik fallback', () => {
   const ctx = animeContext();
-  const players = [
-    { player: 'Animelib', src: 'x', team: { id: 1 } },
+  const kodikOnly = [
+    { player: 'Animelib', src: 'x', team: { id: 1 } }, // без video.quality не считается рабочим
     { player: 'Kodik', src: 'k2', team: { id: 2 } },
     { player: 'Kodik', src: 'k3', team: { id: 3 } }
   ];
-  assert.equal(ctx.pickAnimePlayer(players, '3').src, 'k3');
-  assert.equal(ctx.pickAnimePlayer(players, '1').src, 'k2');
-  assert.equal(ctx.pickAnimePlayer([players[0]], '1'), null);
+  assert.equal(ctx.pickAnimePlayer(kodikOnly, '3').src, 'k3');
+  assert.equal(ctx.pickAnimePlayer(kodikOnly, '1').src, 'k2');
+  assert.equal(ctx.pickAnimePlayer([kodikOnly[0]], '1'), null);
+
+  const mixed = [
+    { player: 'Kodik', src: 'k7', team: { id: 7 } },
+    { player: 'Animelib', video: { quality: [{ quality: 1080, href: '/a.mp4' }] }, team: { id: 7 } },
+    { player: 'Animelib', video: { quality: [{ quality: 720, href: '/b.mp4' }] }, team: { id: 20 } },
+    { player: 'Kodik', src: 'k21', team: { id: 21 } }
+  ];
+  assert.equal(ctx.pickAnimePlayer(mixed, '7', 'animelib').player, 'Animelib');
+  assert.equal(ctx.pickAnimePlayer(mixed, '7', 'kodik').src, 'k7');
+  assert.equal(ctx.pickAnimePlayer(mixed, '21', 'animelib').src, 'k21'); // у выбранной команды только Kodik - не меняем озвучку
+  assert.equal(ctx.pickAnimePlayer(mixed, '999', 'animelib').player, 'Animelib'); // неизвестная команда - первый Animelib
 });
 
 test('«Описание.txt» is plain text: title first, filled fields as «Name: value», the description last', () => {
@@ -213,7 +224,7 @@ test('downloadAnime resolves each selected episode through Kodik, tags the MP4 a
   const logs = [];
   const progress = [];
   const snapshot = {
-    title: 'Пони', stored: { animeQuality: '480' },
+    title: 'Пони', stored: { animeQuality: '480', animePlayer: 'kodik' },
     downloadData: {
       slug: 'x', tabId: 5, metadata: { titleRu: 'Пони', cover: 'https://cover/p.png' }, allCovers: [],
       chapters: [{ id: 11, volume: '1', number: '1', branchId: '7' }, { id: 12, volume: '1', number: '2' }, { id: 13, volume: '1', number: '3' }],
@@ -324,6 +335,9 @@ test('AnimeLIB is wired in: title page, buttons under «Начать смотр�
     assert.match(source('src/core/settings.js'), new RegExp(`'${id}': true`), id);
   }
   assert.match(source('src/core/snapshot.js'), /'animeQuality', 'animeSaveInfo', 'animeSaveText', 'animeSavePoster'/);
+  assert.match(source('src/core/snapshot.js'), /'animePlayer'/);
+  assert.match(source('src/html/settings.html'), /id="anime-player"/);
+  assert.match(source('src/html/panel.html'), /id="anime-player"/);
   // редакторы под аниме: без обложек, студия вместо художника и типа, серии без «Том/Глава», озвучка вместо перевода
   assert.match(source('src/core/panel.js'), /\.\.\.\(siteType === 'anime' \? \[\] : \[\{ id: 'covers'/);
   const metadata = source('src/editors/metadata.js');
@@ -334,4 +348,122 @@ test('AnimeLIB is wired in: title page, buttons under «Начать смотр�
   assert.match(chapters, /label\.textContent = episode \? `Серия \$\{originalCh\.number\}/);
   assert.match(chapters, /episode \? 'Озвучка ' : 'Перевод '/);
   assert.equal((chapters.match(/episode: ch\.episode/g) || []).length, 2, 'флаг серии доходит до originalChapters');
+});
+
+test('resolveAnimelib validates URLs/servers, picks <= quality ceiling, and keeps valid subtitles only', () => {
+  const ctx = animeContext();
+  const servers = [
+    { id: 'main', url: 'https://video1.cdnlibs.org/.аs/' },
+    { id: 'secondary_1', url: 'https://video2.cdnlibs.org/' }
+  ];
+  const player = {
+    player: 'Animelib',
+    video_domain: 'main',
+    team: { id: 7, name: 'AniSlovo' },
+    video: {
+      quality: [
+        { href: '/uploads/v_360.mp4', quality: 360, bitrate: 700 },
+        { href: '/uploads/v_1080_low.mp4', quality: 1080, bitrate: 2000 },
+        { href: '/uploads/v_1080_hi.mp4', quality: 1080, bitrate: 3500 }
+      ]
+    },
+    subtitles: [
+      { format: 'ass', src: 'https://api.cdnlibs.org/uploads/subtitles/ep1.ass' },
+      { format: 'ass', src: 'http://evil.example/bad.ass' }
+    ]
+  };
+  const maxRes = ctx.resolveAnimelib(player, 'max', servers);
+  assert.equal(maxRes.quality, 1080);
+  assert.equal(maxRes.url, 'https://video1.cdnlibs.org/.%D0%B0s/uploads/v_1080_hi.mp4');
+  assert.deepEqual(JSON.parse(JSON.stringify(maxRes.subtitles)), [{ format: 'ass', url: 'https://api.cdnlibs.org/uploads/subtitles/ep1.ass' }]);
+
+  const capped = ctx.resolveAnimelib({ ...player, video_domain: 'secondary_1' }, '720', servers);
+  assert.equal(capped.quality, 360);
+  assert.equal(capped.url, 'https://video2.cdnlibs.org/uploads/v_360.mp4');
+
+  assert.throws(() => ctx.animelibAssetUrl('http://video1.cdnlibs.org/a.mp4'), /не https/);
+  assert.throws(() => ctx.animelibAssetUrl('https://127.0.0.1/a.mp4'), /недопустимый адрес/);
+  assert.throws(() => ctx.animelibAssetUrl('https://evil.example/a.mp4'), /чужой адрес видео/);
+});
+
+test('downloadAnime defaults to Animelib (with .ass subs), warns once if not signed in, and falls back to Kodik or skips', async () => {
+  const fetch = async (url, options) => {
+    url = String(url);
+    if (url.startsWith('https://video1.cdnlibs.org/.%D0%B0s/uploads/ep1_1080.mp4')) return new Response(mp4);
+    if (url === 'https://api.cdnlibs.org/uploads/subtitles/s1.ass') return new Response(new Blob(['[Script Info]\nTitle: S1']));
+    if (url.startsWith('https://kodikplayer.com/seria/')) {
+      return { ok: true, text: async () => '<script src="/assets/js/app.player_single.js"></script>var urlParams=\'{"d":"kodikplayer.com","d_sign":"s1","pd":"kodikplayer.com","pd_sign":"s2","ref":"","ref_sign":"s3"}\';vInfo.type=\'seria\';vInfo.hash=\'h1\';vInfo.id=\'9\';' };
+    }
+    if (url.endsWith('.js')) return { ok: true, text: async () => 'x({type:"POST",url:atob("L2Z0b3I="),cache:!1})' };
+    if (url.startsWith('https://cdn.example/')) return new Response(mp4);
+    if (options?.method === 'POST') return { ok: true, json: async () => ({ links: { 720: [{ src: encodeKodik('//cdn.example/720.mp4') }] } }) };
+    throw new Error('Unexpected fetch: ' + url);
+  };
+  let constantsCalls = 0;
+  let auth = true;
+  const pageCall = async (_site, _fn, [apiPath]) => {
+    if (apiPath.startsWith('/api/constants')) {
+      constantsCalls++;
+      return { success: true, hasAuth: true, data: { videoServers: [{ id: 'main', url: 'https://video1.cdnlibs.org/.аs/' }] } };
+    }
+    if (apiPath === '/api/episodes/1') {
+      return {
+        success: true, hasAuth: auth,
+        data: {
+          players: auth ? [{
+            player: 'Animelib', video_domain: 'main', team: { id: 1, name: 'AniSlovo' },
+            video: { quality: [{ href: '/uploads/ep1_1080.mp4', quality: 1080, bitrate: 3000 }] },
+            subtitles: [{ format: 'ass', src: 'https://api.cdnlibs.org/uploads/subtitles/s1.ass' }]
+          }] : [{ player: 'Kodik', src: '//kodikplayer.com/seria/9/h1/720p', team: { id: 1, name: 'SHIZA' } }]
+        }
+      };
+    }
+    return { success: true, hasAuth: auth, data: { players: [] } };
+  };
+  const ctx = animeContext({ fetch, pageCall });
+  const mp4 = fakeMp4(ctx, false);
+
+  const saved = [];
+  const logs = [];
+  await ctx.downloadAnime({
+    title: 'Тайтл', stored: { animeSaveText: false, animeSavePoster: false },
+    downloadData: { slug: 't', tabId: 1, metadata: { titleRu: 'Тайтл' }, chapters: [{ id: 1, volume: '1', number: '1', branchId: '1' }], selectedChapterIds: [1] }
+  }, { log: (l, e) => logs.push([l, !!e]), progress: () => {}, isCanceled: () => false, save: async (u, n) => saved.push(n) });
+  assert.equal(constantsCalls, 1);
+  assert.deepEqual(saved, ['Тайтл - S01E01.mp4', 'Тайтл - S01E01.ass']);
+  assert.ok(logs.some(([l, e]) => !e && l.includes('[AnimeLIB]') && l.includes('1080p') && l.includes('субтитры (1)')));
+
+  // Не вошёл в аккаунт: для серии 1 подсказка в логе + Kodik, для серии 2 нет ни того ни другого - ошибка про вход
+  auth = false;
+  saved.length = 0;
+  logs.length = 0;
+  await ctx.downloadAnime({
+    title: 'Тайтл', stored: { animeSaveText: false, animeSavePoster: false },
+    downloadData: {
+      slug: 't', tabId: 1, metadata: { titleRu: 'Тайтл' },
+      chapters: [{ id: 1, volume: '1', number: '1', branchId: '1' }, { id: 2, volume: '1', number: '2' }],
+      selectedChapterIds: [1, 2]
+    }
+  }, { log: (l, e) => logs.push([l, !!e]), progress: () => {}, isCanceled: () => false, save: async (u, n) => saved.push(n) });
+  assert.deepEqual(saved, ['Тайтл - S01E01.mp4']);
+  assert.ok(logs.some(([l, e]) => !e && l.includes('войдите на AnimeLIB')));
+  assert.ok(logs.some(([l, e]) => e && l.includes('Серия 2') && l.includes('войдите в аккаунт AnimeLIB')));
+});
+
+test('PAGE_CALLS.animeApi forwards auth headers and reports hasAuth status', async () => {
+  const seen = [];
+  const ctx = vm.createContext({
+    window: { location: { href: 'https://v5.animelib.org/ru/anime/1--x' } },
+    libsaverSiteConfig: () => ({ siteId: '5', referer: 'https://v5.animelib.org/' }),
+    libsaverApiHeaders: cfg => ({ 'Site-Id': cfg.siteId, Authorization: 'Bearer tok123', 'Content-Type': 'application/json' }),
+    fetch: async (url, init) => {
+      seen.push({ url, headers: init.headers });
+      return { ok: true, json: async () => ({ data: { ok: 1 } }) };
+    }
+  });
+  vm.runInContext(source('src/core/page-calls.js') + '\nthis.PAGE_CALLS = PAGE_CALLS;', ctx);
+  const res = await ctx.PAGE_CALLS.animeApi('/api/episodes/1');
+  assert.equal(res.hasAuth, true);
+  assert.equal(seen[0].headers.Authorization, 'Bearer tok123');
+  assert.equal('Content-Type' in seen[0].headers, false);
 });

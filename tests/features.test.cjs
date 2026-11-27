@@ -505,4 +505,13 @@ test('rules.json prioritizes cover.cdnlibs.org over cdnlibs.org and includes Ani
     assert.ok(rule, host);
     assert.equal(rule.action.requestHeaders.find(h => h.header === 'Referer')?.value, 'https://animelib.org/');
   }
+  const novelsRule = rules.find(r => r.condition?.urlFilter === '*novelslib.me/uploads*');
+  assert.ok(novelsRule);
+  assert.equal(novelsRule.action.requestHeaders.find(h => h.header === 'Referer')?.value, 'https://novelslib.me/');
+  for (const host of ['*video*.cdnlibs.org*', '*video*.imglib.info*', '*cdnlibs.org/uploads/subtitles*']) {
+    const rule = rules.find(r => r.condition?.urlFilter === host);
+    assert.ok(rule, host);
+    assert.ok(rule.priority > genericCdn.priority);
+    assert.equal(rule.action.requestHeaders.find(h => h.header === 'Referer')?.value, 'https://animelib.org/');
+  }
 });

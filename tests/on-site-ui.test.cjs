@@ -3900,3 +3900,23 @@ test('engine + queue-store + background survive restart, revoke multi-part blob 
   await settle();
   assert.equal(storageData['downloadedChapters:an1'].count, 1);
 });
+
+test('anime panel shows synced player selector next to format and keeps it hidden on manga', async () => {
+  const animeUrl = 'https://v5.animelib.org/ru/anime/26682--demons-crest-anime';
+  const animePage = panelPage({ me: { tabId: 7, url: animeUrl }, stored: { animeQuality: '1080' } });
+  animePage.ctx.loadTitleData = async () => ({ slug: '123--title', siteKey: 'animelib', siteType: 'anime', title: 'Герб демонов', chapters: panelChapters, allChapters: panelChapters, covers: [] });
+  await animePage.settle();
+  assert.equal(animePage.element('anime-player').has('hidden'), false);
+  assert.equal(animePage.element('anime-player').value, 'animelib');
+  assert.equal(animePage.ctx.sectionSubtitle('video', { animePlayer: 'animelib', animeQuality: '1080' }, {}), 'AnimeLIB · 1080p');
+  animePage.element('anime-player').value = 'kodik';
+  animePage.element('anime-player').fire('change');
+  await animePage.settle();
+  assert.equal(animePage.data.animePlayer, 'kodik');
+
+  const mangaPage = panelPage({ me: { tabId: 7, url: panelUrl } });
+  await mangaPage.settle();
+  assert.equal(mangaPage.element('anime-player').has('hidden'), true);
+  assert.match(functionSource('src/core/settings.js', 'resetGroupSettings'), /pdf-jpeg-quality-value/);
+  assert.doesNotMatch(source('src/core/settings.js'), /enableMetadataEditor|enableCoverEditor|enableChaptersEditor/);
+});
