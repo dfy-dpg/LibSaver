@@ -49,7 +49,7 @@ body:
     id: format
     attributes:
       label: Формат файла
-      options: [EPUB, FB2, PDF, CBZ, TXT, HTML, Не связано со скачиванием]
+      options: [EPUB, FB2, PDF, CBZ, TXT, HTML, MP4, Не связано со скачиванием]
 
   - type: input
     id: version
