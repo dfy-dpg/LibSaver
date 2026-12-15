@@ -101,6 +101,7 @@ function processChapters(chaptersList, format, savedChapters) {
       branchTeamName: teamName,
       branches: branches, // Сохраняем нормализованные branches
       ...(item.episode && { episode: true }), // серия AnimeLIB: том - сезон
+      ...(item.teamsPending && { teamsPending: true }),
       displayTitle: item.episode ? chapterLabel({ episode: true, volume: vol, number: num, name }) : formatChapterTitle(vol, num, name, format.tocFormat, format.customTocFormat, format.hideChapterName, format.hideVolumeNumber)
     });
   });
@@ -142,15 +143,16 @@ async function readTocFormat() {
 }
 
 // Главы с выбранными переводами: применяет приоритет и сохраняет его вместе с главами в titleData
-async function prepareChapters(slug, rawChapters, saved) {
+async function prepareChapters(slug, rawChapters, saved, titleTeams = saved?.titleTeams) {
   const chapters = processChapters(rawChapters, await readTocFormat(), saved?.chapters);
   const chapterBranchOverrides = saved?.chapterBranchOverrides || {};
-  const translatorPriority = applyTranslatorPriority(chapters, saved?.translatorPriority || [], chapterBranchOverrides);
+  const translatorPriority = applyTranslatorPriority(chapters, saved?.translatorPriority || [], chapterBranchOverrides, titleTeams || []);
 
   await updateTitleStore(['titleData'], slug, ({ titleData }) => {
     const title = titleData[slug] ??= { chapters: null, metadata: {} };
     title.translatorPriority = translatorPriority;
     title.chapterBranchOverrides = chapterBranchOverrides;
+    if (titleTeams) title.titleTeams = titleTeams;
     title.chapters = chapters;
   });
 
@@ -193,7 +195,7 @@ async function loadTitleData({ tabId, url, force = false, onProgress }) {
     if (hasChapters && hasMetadata && hasCovers && hasOriginalMetadata && isCacheFresh) {
       await chrome.storage.local.set({ currentSlug: urlSlug });
 
-      const { chapters: allChapters, translatorPriority, chapterBranchOverrides } = await prepareChapters(urlSlug, cached.chapters, cached);
+      const { chapters: allChapters, translatorPriority, chapterBranchOverrides } = await prepareChapters(urlSlug, cached.chapters, cached, cached.titleTeams);
       const covers = (cached.covers || (cached.metadata.cover ? [cached.metadata.cover] : [])).map(cover => cover.url ?? cover);
 
       return {
@@ -229,7 +231,7 @@ async function loadTitleData({ tabId, url, force = false, onProgress }) {
 
   // Загружаем приоритет переводчиков (НЕ восстанавливаем диапазон - пользователь может свободно менять его)
   const { titleData: storedTitles } = await getTitleStore(['titleData'], slug);
-  const { chapters: allChapters, translatorPriority, chapterBranchOverrides } = await prepareChapters(slug, chaptersResult.chapters, storedTitles?.[slug]);
+  const { chapters: allChapters, translatorPriority, chapterBranchOverrides } = await prepareChapters(slug, chaptersResult.chapters, storedTitles?.[slug], chaptersResult.titleTeams);
 
   // Метаданные
   let metadata = storedTitles?.[slug]?.metadata || {};

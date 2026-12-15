@@ -59,8 +59,8 @@ function getUniqueChapters(chapters) {
 }
 
 // Выбирает перевод для каждой главы: меняет chapters и chapterBranchOverrides на месте.
-// Пустой translatorPriority строится по числу глав у переводчика; возвращает применённый приоритет.
-function applyTranslatorPriority(chapters, translatorPriority, chapterBranchOverrides) {
+// Пустой translatorPriority строится по числу глав у переводчика (или fallbackTeams при отложенной проверке озвучек); возвращает применённый приоритет.
+function applyTranslatorPriority(chapters, translatorPriority, chapterBranchOverrides, fallbackTeams = []) {
   if (translatorPriority.length === 0) {
     const translatorCounts = {};
     chapters.forEach(ch => {
@@ -76,6 +76,9 @@ function applyTranslatorPriority(chapters, translatorPriority, chapterBranchOver
     });
 
     translatorPriority = Object.keys(translatorCounts).sort((a, b) => translatorCounts[b] - translatorCounts[a]);
+    if (translatorPriority.length === 0 && Array.isArray(fallbackTeams) && fallbackTeams.length > 0) {
+      translatorPriority = [...new Set(fallbackTeams.map(getTranslatorKey))];
+    }
   }
 
   const uniqueChapters = getUniqueChapters(chapters);

@@ -122,18 +122,24 @@ async function saveEpisodeSubtitles(subtitles, baseName, folder, hooks, stop) {
   return count;
 }
 
-// Плеер выбранной команды по предпочтению ('animelib' с запасом Kodik той же команды | 'kodik'), иначе первый доступный серии
-function pickAnimePlayer(players, teamId, preferred = 'kodik') {
+// Плеер выбранной команды по приоритету ('animelib' с запасом Kodik той же команды | 'kodik'), иначе первый доступный серии
+function pickAnimePlayer(players, teamPriority, preferred = 'kodik') {
   const list = players || [];
-  const sameTeam = player => teamId != null && String(player.team?.id) === String(teamId);
-  if (preferred === 'animelib') {
-    return list.find(p => isAnimelibPlayer(p) && sameTeam(p))
-      || list.find(p => isKodikPlayer(p) && sameTeam(p))
-      || list.find(isAnimelibPlayer)
-      || list.find(isKodikPlayer)
-      || null;
+  const priorities = (Array.isArray(teamPriority) ? teamPriority : [teamPriority])
+    .filter(id => id != null && id !== '')
+    .map(String);
+  const findForTeam = (pred, id) => list.find(p => pred(p) && String(p.team?.id) === id);
+  for (const id of priorities) {
+    if (preferred === 'animelib') {
+      const hit = findForTeam(isAnimelibPlayer, id) || findForTeam(isKodikPlayer, id);
+      if (hit) return hit;
+    } else {
+      const hit = findForTeam(isKodikPlayer, id);
+      if (hit) return hit;
+    }
   }
-  return list.find(p => isKodikPlayer(p) && sameTeam(p)) || list.find(isKodikPlayer) || null;
+  if (preferred === 'animelib') return list.find(isAnimelibPlayer) || list.find(isKodikPlayer) || null;
+  return list.find(isKodikPlayer) || null;
 }
 
 // Расширению открыты все сайты (<all_urls>), а адрес плеера приходит из API AnimeLIB: запросы - только по https к хостам Kodik, без cookie
@@ -401,8 +407,9 @@ async function tagMp4(blob, tags) {
 
 // «Описание.txt»: всё о тайтле обычным текстом, открывается в Блокноте
 function buildAnimeInfoText(metadata) {
-  const title = metadata.titleRu || metadata.titleOriginal || metadata.titleEn || '';
+  const duration = metadata.duration && /\d/.test(String(metadata.duration)) ? String(metadata.duration).trim() : '';
   const lines = [
+    ['Название на русском', metadata.titleRu],
     ['Оригинальное название', metadata.titleOriginal],
     ['Английское название', metadata.titleEn],
     ['Другие названия', String(metadata.titleAlt || '').split('\n').map(name => name.trim()).filter(Boolean).join(', ')],
@@ -412,16 +419,19 @@ function buildAnimeInfoText(metadata) {
     ['Возраст', metadata.ageRestriction],
     ['Студия', metadata.publisher],
     ['Автор', metadata.author],
-    ['Длительность', metadata.duration],
+    ['Длительность', duration],
     ['Жанры', metadata.genres],
     ['Метки', metadata.tags],
     ['Оценка Shikimori', metadata.rating],
     ['Shikimori', metadata.shikimori]
   ].filter(([, value]) => value).map(([name, value]) => `${name}: ${value}`);
-  return [title, '', ...lines, ...(metadata.description ? ['', 'Описание:', metadata.description] : [])].join('\r\n') + '\r\n';
+  return [...lines, ...(metadata.description ? [...(lines.length ? [''] : []), 'Описание:', metadata.description] : [])].join('\r\n') + '\r\n';
 }
 
-// Описание (Описание.txt) и обложка в папку серий - каждое по своей галочке «Видео». Обложка тайтла с cover.hentaicdn.org отдаётся без Referer
+const COVER_EXT_BY_MIME = { 'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif', 'image/avif': 'avif' };
+
+// Описание (Описание.txt) и обложка в папку серий - каждое по своей галочке «Видео».
+// Обложку качаем через fetch -> blob:, потому что прямой chrome.downloads на CDN нередко получает 403 (poster.htm)
 async function saveTitleExtras(snapshot, folder, hooks) {
   const data = snapshot.downloadData;
   const metadata = data.metadata || {};
@@ -439,16 +449,23 @@ async function saveTitleExtras(snapshot, folder, hooks) {
     }
   }
   if (snapshot.stored?.animeSavePoster !== false && cover) {
-    const type = cover.match(/^data:image\/(jpe?g|png|webp)|\.(jpe?g|png|webp)(?=$|\?)/i);
-    let url = cover;
+    let url = null;
     try {
-      // data: URL загрузчик браузера принимает не везде - отдаём blob:, как Описание.txt
-      if (cover.startsWith('data:')) url = URL.createObjectURL(await (await fetch(cover)).blob());
-      await hooks.save(url, `poster.${type?.[1] || type?.[2] || 'jpg'}`, folder);
+      const response = await fetch(cover, cover.startsWith('data:') ? undefined : { credentials: 'omit' });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const blob = await response.blob();
+      if (blob.type && !blob.type.startsWith('image/')) {
+        throw new Error(`сервер вернул не картинку (${blob.type})`);
+      }
+      const typeFromUrl = cover.match(/^data:image\/(jpe?g|png|webp|gif|avif)|\.(jpe?g|png|webp|gif|avif)(?=$|\?)/i);
+      const rawExt = COVER_EXT_BY_MIME[blob.type?.toLowerCase()] || typeFromUrl?.[1] || typeFromUrl?.[2] || 'jpg';
+      const ext = rawExt.toLowerCase() === 'jpeg' ? 'jpg' : rawExt.toLowerCase();
+      url = URL.createObjectURL(blob);
+      await hooks.save(url, `poster.${ext}`, folder);
     } catch (e) {
       hooks.log(`Не удалось сохранить обложку: ${e.message}`, true);
     } finally {
-      if (url !== cover) setTimeout(() => URL.revokeObjectURL(url), 60000);
+      if (url) setTimeout(() => URL.revokeObjectURL(url), 60000);
     }
   }
 }
@@ -509,11 +526,16 @@ async function downloadAnime(snapshot, hooks) {
       const details = await pageCall('animelib', 'animeApi', [`/api/episodes/${encodeURIComponent(episode.id)}`], data.tabId);
       if (!details?.success) throw new Error(details?.error || 'нет ответа API');
       stop();
-      // Озвучка, выбранная для серии в редакторе глав (ключ «branch_team», у аниме branch - id команды), важнее выбранной при загрузке тайтла
+      // Озвучка, выбранная для серии в редакторе глав (ключ «branch_team»), затем общий список приоритета озвучек, затем исходная команда серии
       const override = snapshot.titleExtras?.chapterBranchOverrides?.[episode.id];
-      const teamId = override ? override.split('_')[0] : episode.branchId;
+      const teamKeyId = key => typeof key === 'string' && key ? key.split('_')[0] : null;
+      const teamIds = [
+        teamKeyId(override),
+        ...(Array.isArray(snapshot.titleExtras?.translatorPriority) ? snapshot.titleExtras.translatorPriority.map(teamKeyId) : []),
+        episode.branchId
+      ].filter(Boolean);
       const players = details.data?.players || [];
-      const player = pickAnimePlayer(players, teamId, preferredPlayer);
+      const player = pickAnimePlayer(players, teamIds, preferredPlayer);
       if (preferredPlayer === 'animelib' && !isAnimelibPlayer(player)) {
         if (details.hasAuth === false && !players.some(isAnimelibPlayer) && !warnedAuth) {
           warnedAuth = true;

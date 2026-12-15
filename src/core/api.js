@@ -40,29 +40,176 @@ function extractTextFromNodes(nodes) {
 // AnimeLIB: запрос к API через страницу сайта, ответ - поле data
 async function animeApi(tabId, path) {
   const result = await pageCall('animelib', 'animeApi', [path], tabId);
-  if (!result?.success) throw new Error(result?.error || 'Нет ответа API AnimeLIB');
+  if (!result?.success) {
+    throw Object.assign(new Error(result?.error || 'Нет ответа API AnimeLIB'), {
+      status: result?.status || 0,
+      retryAfter: result?.retryAfter || 0
+    });
+  }
   return result.data;
 }
 
 const namesOf = list => Array.isArray(list) ? list.map(item => item?.rus_name || item?.name || '').filter(Boolean).join(', ') : '';
 
-// Серии AnimeLIB в виде глав: сезон - том. Какие озвучки есть у серии, API говорит только по каждой серии отдельно,
-// поэтому переводы серии - все команды тайтла, а плеер под выбранную команду движок ищет при загрузке (engine/anime.js)
+const ANIME_EAGER_TEAM_LIMIT = 24;
+const ANIME_GENTLE_THRESHOLD = 72;
+
+// Уникальные команды (озвучки / субтитры), реально присутствующие в players серии AnimeLIB
+function extractAnimeEpisodeBranches(players) {
+  const byTeam = new Map();
+  for (const player of players || []) {
+    const id = player?.team?.id;
+    if (id == null || byTeam.has(String(id))) continue;
+    byTeam.set(String(id), { branch_id: id, teams: [{ id, name: player.team?.name || 'Неизвестный' }] });
+  }
+  return [...byTeam.values()];
+}
+
+async function loadAnimeEpisodeTeams(tabId, episodeId) {
+  const details = await animeApi(tabId, `/api/episodes/${encodeURIComponent(episodeId)}`);
+  return extractAnimeEpisodeBranches(details?.players);
+}
+
+// Адаптивная очередь проверки озвучек серий:
+// до 72 серий — быстрый щадящий старт (~90 мс), больше 72 — плавный старт (~200 мс) с автоторможением при 429 и возвратом скорости
+async function fetchAnimeEpisodeTeamsQueue({ episodes, tabId = null, fetchEpisode = loadAnimeEpisodeTeams, onEpisode, onRateLimit, isAborted, controller }) {
+  const list = [...(episodes || [])];
+  if (!list.length && !controller) return new Map();
+  const gentle = list.length > ANIME_GENTLE_THRESHOLD;
+  const baseDelay = gentle ? 200 : 90;
+  const startConcurrency = gentle ? 3 : 4;
+  let activeConcurrency = startConcurrency;
+  let delayMs = baseDelay;
+  let nextStartAt = 0;
+  let pauseUntil = 0;
+  let backoffMs = 2500;
+  let consecutiveOk = 0;
+  const attempts = new Map();
+  const results = new Map();
+  const urgentQueue = [];
+  const urgentWaiters = new Map();
+  const inFlight = new Set();
+  const queue = list.slice();
+  const sleep = ms => new Promise(resolve => (typeof setTimeout === 'function' ? setTimeout(resolve, ms) : resolve()));
+
+  const settleUrgent = (id, fn) => {
+    const waiters = urgentWaiters.get(id);
+    if (!waiters) return;
+    urgentWaiters.delete(id);
+    for (const w of waiters) fn(w);
+  };
+
+  if (controller) {
+    controller.requestEpisode = episode => {
+      if (results.has(episode.id)) return Promise.resolve(results.get(episode.id));
+      return new Promise((resolve, reject) => {
+        const listForId = urgentWaiters.get(episode.id) || [];
+        listForId.push({ resolve, reject });
+        urgentWaiters.set(episode.id, listForId);
+        const queuedIdx = queue.findIndex(item => item.id === episode.id);
+        if (queuedIdx >= 0) queue.splice(queuedIdx, 1);
+        if (!inFlight.has(episode.id) && !urgentQueue.some(item => item.id === episode.id)) {
+          urgentQueue.unshift(episode);
+        }
+      });
+    };
+  }
+
+  const runWorker = async workerIndex => {
+    while ((urgentQueue.length > 0 || queue.length > 0) && !isAborted?.()) {
+      if (workerIndex >= activeConcurrency) {
+        await sleep(Math.max(150, delayMs));
+        continue;
+      }
+      const now = Date.now();
+      const slot = Math.max(now, pauseUntil, nextStartAt);
+      nextStartAt = slot + delayMs;
+      if (slot > now) await sleep(slot - now);
+      while (pauseUntil > Date.now() && !isAborted?.()) {
+        await sleep(pauseUntil - Date.now());
+      }
+      if (isAborted?.()) return;
+      const episode = urgentQueue.shift() || queue.shift();
+      if (!episode || isAborted?.()) return;
+      if (results.has(episode.id)) {
+        settleUrgent(episode.id, w => w.resolve(results.get(episode.id)));
+        continue;
+      }
+      const tries = (attempts.get(episode.id) || 0) + 1;
+      attempts.set(episode.id, tries);
+      inFlight.add(episode.id);
+      try {
+        const branches = await fetchEpisode(tabId, episode.id);
+        backoffMs = 2500;
+        consecutiveOk++;
+        if (consecutiveOk >= 12) {
+          consecutiveOk = 0;
+          delayMs = Math.max(baseDelay, Math.round(delayMs * 0.85));
+          if (activeConcurrency < startConcurrency) activeConcurrency++;
+        }
+        results.set(episode.id, branches);
+        await onEpisode?.(episode, branches);
+        settleUrgent(episode.id, w => w.resolve(branches));
+      } catch (err) {
+        const rateLimited = err?.status === 429 || /HTTP 429/.test(String(err?.message || ''));
+        if (rateLimited && tries < 5) {
+          consecutiveOk = 0;
+          const wait = Math.min(20000, Math.max(backoffMs, (err?.retryAfter || 0) * 1000));
+          pauseUntil = Math.max(pauseUntil, Date.now() + wait);
+          activeConcurrency = 1;
+          delayMs = Math.min(700, Math.max(delayMs, Math.round(delayMs * 1.4)));
+          backoffMs = Math.min(20000, Math.round(wait * 1.6));
+          onRateLimit?.(wait);
+          if (urgentWaiters.has(episode.id)) urgentQueue.unshift(episode);
+          else queue.unshift(episode);
+        } else if (tries < 2 && !isAborted?.()) {
+          pauseUntil = Math.max(pauseUntil, Date.now() + 800);
+          if (urgentWaiters.has(episode.id)) urgentQueue.push(episode);
+          else queue.push(episode);
+        } else {
+          settleUrgent(episode.id, w => w.reject(err));
+        }
+      } finally {
+        inFlight.delete(episode.id);
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: startConcurrency }, (_, index) => runWorker(index)));
+  return results;
+}
+
+// Серии AnimeLIB в виде глав: сезон - том. Какие озвучки есть у серии, API отдаёт только по каждой серии отдельно (/api/episodes/{id}):
+// до 24 серий загружаем озвучки сразу, при большом числе - не тормозим открытие окна и проверяем плавно в фоне в разделе «Серии»
 async function loadAnimeChapters(tabId, slug) {
   const [episodes, title] = await Promise.all([
     animeApi(tabId, `/api/episodes?anime_id=${encodeURIComponent(slug)}`),
     animeApi(tabId, `/api/anime/${encodeURIComponent(slug)}?fields[]=teams`)
   ]);
-  const branches = (title.teams || []).map(team => ({ branch_id: team.id, teams: [{ id: team.id, name: team.name }] }));
-  const chapters = episodes.map(episode => ({
-    id: episode.id, volume: episode.season || '1', number: episode.number, name: episode.name || '', episode: true, branches
-  }));
-  return { success: true, slug, chapters };
+  const titleTeams = (title.teams || []).map(team => ({ branch_id: team.id, teams: [{ id: team.id, name: team.name }] }));
+  const eagerMap = episodes.length <= ANIME_EAGER_TEAM_LIMIT
+    ? await fetchAnimeEpisodeTeamsQueue({ episodes, tabId })
+    : new Map();
+
+  const chapters = episodes.map(episode => {
+    const known = eagerMap.has(episode.id);
+    return {
+      id: episode.id,
+      volume: episode.season || '1',
+      number: episode.number,
+      name: episode.name || '',
+      episode: true,
+      branches: known ? eagerMap.get(episode.id) : [],
+      ...(!known && { teamsPending: true })
+    };
+  });
+  return { success: true, slug, chapters, titleTeams };
 }
 
 async function loadAnimeMetadata(tabId, slug) {
   const fields = ['eng_name', 'otherNames', 'summary', 'releaseDate', 'genres', 'tags', 'teams', 'authors', 'publisher', 'anime_status_id', 'time', 'episodes_count', 'type_id'];
   const data = await animeApi(tabId, `/api/anime/${encodeURIComponent(slug)}?${fields.map(field => `fields[]=${field}`).join('&')}`);
+  const rawDuration = String(data.time?.formated || '').trim();
   const metadata = {
     titleRu: data.rus_name || '',
     titleEn: data.eng_name || '',
@@ -82,7 +229,7 @@ async function loadAnimeMetadata(tabId, slug) {
     cover: data.cover?.default || data.cover?.md || '',
     allCovers: [],
     totalChapters: data.items_count?.uploaded || 0,
-    duration: data.time?.formated || '',
+    duration: Number(data.time?.value) > 0 && /\d/.test(rawDuration) ? rawDuration : '',
     rating: data.shiki_rate ? String(data.shiki_rate) : '',
     shikimori: data.shikimori_href || ''
   };

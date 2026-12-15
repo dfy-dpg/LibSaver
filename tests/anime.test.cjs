@@ -65,22 +65,25 @@ test('player: selects by preferred player with team priority and safe Kodik fall
   assert.equal(ctx.pickAnimePlayer(mixed, '7', 'animelib').player, 'Animelib');
   assert.equal(ctx.pickAnimePlayer(mixed, '7', 'kodik').src, 'k7');
   assert.equal(ctx.pickAnimePlayer(mixed, '21', 'animelib').src, 'k21'); // у выбранной команды только Kodik - не меняем озвучку
+  assert.equal(ctx.pickAnimePlayer(mixed, ['999', '20', '7'], 'animelib').team.id, 20); // идём по списку приоритета
   assert.equal(ctx.pickAnimePlayer(mixed, '999', 'animelib').player, 'Animelib'); // неизвестная команда - первый Animelib
 });
 
-test('«Описание.txt» is plain text: title first, filled fields as «Name: value», the description last', () => {
+test('«Описание.txt» is plain text: «Название на русском», valid duration only, description last', () => {
   const ctx = animeContext();
   const text = ctx.buildAnimeInfoText({
     titleRu: 'Пони', titleOriginal: 'Umayuru', titleAlt: 'Uma\nУмаюру', description: 'Описание <b>', year: '2026-09-27', status: 'Онгоинг', ageRestriction: 'PG-13',
-    publisher: 'Atorie A.B.C.', genres: 'Комедия, Повседневность', tags: 'Еда, Чиби', rating: '6.3', shikimori: 'https://shikimori.io/animes/64867'
+    publisher: 'Atorie A.B.C.', duration: '24 мин.', genres: 'Комедия, Повседневность', tags: 'Еда, Чиби', rating: '6.3', shikimori: 'https://shikimori.io/animes/64867'
   });
-  assert.equal(text.split('\r\n')[0], 'Пони');
-  for (const line of ['Оригинальное название: Umayuru', 'Другие названия: Uma, Умаюру', 'Год: 2026-09-27', 'Студия: Atorie A.B.C.', 'Жанры: Комедия, Повседневность',
+  assert.equal(text.split('\r\n')[0], 'Название на русском: Пони');
+  for (const line of ['Название на русском: Пони', 'Оригинальное название: Umayuru', 'Другие названия: Uma, Умаюру', 'Год: 2026-09-27',
+    'Студия: Atorie A.B.C.', 'Длительность: 24 мин.', 'Жанры: Комедия, Повседневность',
     'Метки: Еда, Чиби', 'Оценка Shikimori: 6.3', 'Shikimori: https://shikimori.io/animes/64867']) {
-    assert.ok(text.includes(`\r\n${line}\r\n`), line);
+    assert.ok(text.includes(`\r\n${line}\r\n`) || text.startsWith(line + '\r\n'), line);
   }
   assert.ok(text.endsWith('\r\n\r\nОписание:\r\nОписание <b>\r\n'));
-  assert.equal(ctx.buildAnimeInfoText({ titleRu: 'X' }), 'X\r\n\r\n');
+  // Пустая строка вида « мин.» без цифр не печатается в файле
+  assert.equal(ctx.buildAnimeInfoText({ titleRu: 'X', duration: ' мин.' }), 'Название на русском: X\r\n\r\n'.replace('\r\n\r\n', '\r\n'));
 });
 
 // Маленький MP4: ftyp, moov (trak/.../stco со смещением куска видео, старый udta), mdat. moovLast - moov после mdat
@@ -210,7 +213,8 @@ test('downloadAnime resolves each selected episode through Kodik, tags the MP4 a
       return { ok: true, json: async () => ({ links: { 360: [{ src: encodeKodik('//cdn.example/360.mp4:hls:manifest.m3u8') }], 720: [{ src: encodeKodik('//cdn.example/720.mp4:hls:manifest.m3u8') }] } }) };
     }
     if (url.startsWith('https://cdn.example/')) return new Response(mp4);
-    if (url.startsWith('data:')) return new Response(new Blob(['PNG']));
+    if (url.startsWith('https://cover/')) return new Response(new Blob(['PNG'], { type: 'image/png' }));
+    if (url.startsWith('data:')) return new Response(new Blob(['PNG'], { type: 'image/png' }));
     return { ok: true, text: async () => html };
   };
   const players = { 11: [{ player: 'Kodik', src: '//kodikplayer.com/seria/42/h1/720p', team: { id: 7, name: 'SHIZA' } }], 12: [] };
@@ -239,8 +243,8 @@ test('downloadAnime resolves each selected episode through Kodik, tags the MP4 a
   });
   assert.equal(result.filename, 'Пони');
   assert.deepEqual(Array.from(result.completeChapters, c => ({ ...c })), [{ volume: '1', number: '1' }]);
-  assert.deepEqual(saved, [['blob:video', 'Описание.txt', 'Пони'], ['https://cover/p.png', 'poster.png', 'Пони'], ['blob:video', 'Пони - S01E01.mp4', 'Пони']]);
-  assert.ok((await ctx.blobs[0].text()).startsWith('Пони\r\n'), 'Описание.txt');
+  assert.deepEqual(saved, [['blob:video', 'Описание.txt', 'Пони'], ['blob:video', 'poster.png', 'Пони'], ['blob:video', 'Пони - S01E01.mp4', 'Пони']]);
+  assert.ok((await ctx.blobs[0].text()).startsWith('Название на русском: Пони\r\n'), 'Описание.txt');
   const file = Buffer.from(await ctx.blobs.at(-1).arrayBuffer());
   assert.ok(file.includes('tvsh') && file.includes('Пони'), 'описание записано в MP4');
   assert.equal(posts[0][0], 'https://kodikplayer.com/ftor2');
@@ -466,4 +470,102 @@ test('PAGE_CALLS.animeApi forwards auth headers and reports hasAuth status', asy
   assert.equal(res.hasAuth, true);
   assert.equal(seen[0].headers.Authorization, 'Bearer tok123');
   assert.equal('Content-Type' in seen[0].headers, false);
+
+  const errCtx = vm.createContext({
+    window: { location: { href: 'https://v5.animelib.org/' } },
+    libsaverSiteConfig: () => ({ siteId: '5', referer: 'https://v5.animelib.org/' }),
+    libsaverApiHeaders: cfg => ({ 'Site-Id': cfg.siteId }),
+    fetch: async () => ({ ok: false, status: 429, headers: new Headers({ 'retry-after': '5' }) })
+  });
+  vm.runInContext(source('src/core/page-calls.js') + '\nthis.PAGE_CALLS = PAGE_CALLS;', errCtx);
+  const errRes = await errCtx.PAGE_CALLS.animeApi('/api/episodes/1');
+  assert.equal(errRes.success, false);
+  assert.equal(errRes.status, 429);
+  assert.equal(errRes.retryAfter, 5);
+});
+
+test('saveTitleExtras refuses non-image/403 cover responses instead of saving poster.htm, and loadAnimeChapters handles small vs large anime honestly', async () => {
+  const ctx = animeContext({
+    fetch: async () => new Response('<html>403 Forbidden</html>', { status: 403, headers: { 'content-type': 'text/html' } })
+  });
+  const saved = [];
+  const logs = [];
+  await ctx.saveTitleExtras({
+    stored: { animeSaveText: false, animeSavePoster: true },
+    downloadData: { metadata: { cover: 'https://cover.hentaicdn.org/uploads/anime/1/cover/a.jpg' }, allCovers: [] }
+  }, 'Тайтл', { save: async (u, n) => saved.push(n), log: (l, e) => logs.push([l, !!e]) });
+  assert.deepEqual(saved, []);
+  assert.ok(logs.some(([l, e]) => e && l.includes('Не удалось сохранить обложку')));
+
+  // Проверка 200 HTML вместо картинки
+  const htmlCtx = animeContext({
+    fetch: async () => new Response('<html>blocked</html>', { status: 200, headers: { 'content-type': 'text/html' } })
+  });
+  logs.length = 0;
+  await htmlCtx.saveTitleExtras({
+    stored: { animeSaveText: false, animeSavePoster: true },
+    downloadData: { metadata: { cover: 'https://cover.hentaicdn.org/a.jpg' }, allCovers: [] }
+  }, 'Тайтл', { save: async (u, n) => saved.push(n), log: (l, e) => logs.push([l, !!e]) });
+  assert.deepEqual(saved, []);
+  assert.ok(logs.some(([l, e]) => e && l.includes('не картинку')));
+
+  // api.js: <= 24 серий -> реальные озвучки по каждой серии; > 24 (как One Piece) -> без фальшивых 1180 сер. и лишних 1180 запросов
+  const calls = [];
+  const apiCtx = vm.createContext({
+    setTimeout: fn => fn(),
+    siteKeyOfTab: async () => 'animelib',
+    pageCall: async (_site, _fn, [apiPath]) => {
+      calls.push(apiPath);
+      if (apiPath.startsWith('/api/episodes?anime_id=small')) {
+        return { success: true, data: [{ id: 1, season: '1', number: '1' }, { id: 2, season: '1', number: '2' }] };
+      }
+      if (apiPath.startsWith('/api/episodes?anime_id=big')) {
+        return { success: true, data: Array.from({ length: 30 }, (_, i) => ({ id: 100 + i, season: '1', number: String(i + 1) })) };
+      }
+      if (apiPath.startsWith('/api/anime/')) {
+        return { success: true, data: { time: { value: null, formated: ' мин.' }, teams: [{ id: 1, name: 'Team A' }, { id: 2, name: 'Team B' }] } };
+      }
+      if (apiPath === '/api/episodes/1') return { success: true, data: { players: [{ team: { id: 1, name: 'Team A' } }, { team: { id: 2, name: 'Team B' } }] } };
+      if (apiPath === '/api/episodes/2') return { success: true, data: { players: [{ team: { id: 1, name: 'Team A' } }] } };
+      return { success: true, data: {} };
+    }
+  });
+  vm.runInContext(source('src/core/api.js'), apiCtx);
+  const small = await apiCtx.loadAnimeChapters(1, 'small');
+  assert.deepEqual(Array.from(small.chapters[0].branches, b => b.teams[0].name), ['Team A', 'Team B']);
+  assert.deepEqual(Array.from(small.chapters[1].branches, b => b.teams[0].name), ['Team A']);
+  assert.equal(Boolean(small.chapters[0].teamsPending), false);
+
+  calls.length = 0;
+  const big = await apiCtx.loadAnimeChapters(1, 'big');
+  assert.equal(calls.filter(c => c.startsWith('/api/episodes/')).length, 0);
+  assert.equal(big.chapters.length, 30);
+  assert.equal(big.chapters[0].teamsPending, true);
+  assert.deepEqual(Array.from(big.chapters[0].branches), []);
+  assert.deepEqual(Array.from(big.titleTeams, t => t.teams[0].name), ['Team A', 'Team B']);
+
+  const meta = await apiCtx.loadAnimeMetadata(1, 'small');
+  assert.equal(meta.metadata.duration, '');
+
+  // downloadAnime учитывает translatorPriority целиком (если #1 отсутствует в серии - берёт #2, а не случайную)
+  const dlCtx = animeContext({
+    fetch: async () => new Response(fakeMp4(animeContext(), false)),
+    pageCall: async () => ({
+      success: true, hasAuth: true,
+      data: {
+        players: [
+          { player: 'Kodik', src: '//kodikplayer.com/seria/1/h/720p', team: { id: 1, name: 'Other' } },
+          { player: 'Animelib', video_domain: 'main', team: { id: 20, name: 'SHIZA' }, video: { quality: [{ href: '/u/20.mp4', quality: 1080 }] } }
+        ]
+      }
+    })
+  });
+  const dlLogs = [];
+  await dlCtx.downloadAnime({
+    title: 'Очередь',
+    stored: { animeSaveText: false, animeSavePoster: false },
+    titleExtras: { chapterBranchOverrides: {}, translatorPriority: ['999_999', '20_20'] },
+    downloadData: { slug: 'o', tabId: 1, metadata: { titleRu: 'Очередь' }, chapters: [{ id: 1, volume: '1', number: '1', branchId: '999' }], selectedChapterIds: [1] }
+  }, { log: l => dlLogs.push(l), progress: () => {}, isCanceled: () => false, save: async () => {} });
+  assert.ok(dlLogs.some(l => l.includes('SHIZA') && l.includes('[AnimeLIB]')));
 });

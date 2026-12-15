@@ -210,6 +210,14 @@
       background: var(--accent-soft);
       color: var(--text-primary);
     }
+    .chapter-translator.static {
+      cursor: default;
+      opacity: 0.85;
+    }
+    .chapter-translator.static:hover {
+      background: var(--background-elevated-2);
+      color: var(--text-secondary);
+    }
     .translator-priority-header {
       font-size: 13px;
       color: var(--text-secondary);
@@ -351,6 +359,9 @@
 
   <script src="../utils/header.js"></script>
   <script src="../core/theme.js"></script>
+  <script src="../core/page-calls.js"></script>
+  <script src="../utils/page-call.js"></script>
+  <script src="../core/api.js"></script>
   <script src="../core/chapter-range.js"></script>
   <script src="../utils/autosave.js"></script>
   <script src="../editors/chapters.js"></script>

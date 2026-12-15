@@ -181,7 +181,15 @@ const PAGE_CALLS = {
       delete headers['Content-Type'];
       const hasAuth = Boolean(headers.Authorization);
       const response = await fetch('https://hapi.hentaicdn.org' + path, { headers });
-      if (!response.ok) return { success: false, error: `HTTP ${response.status}`, hasAuth };
+      if (!response.ok) {
+        return {
+          success: false,
+          status: response.status,
+          retryAfter: Number(response.headers?.get('retry-after')) || 0,
+          error: `HTTP ${response.status}`,
+          hasAuth
+        };
+      }
       return { success: true, data: (await response.json()).data, hasAuth };
     } catch (e) {
       return { success: false, error: e.toString() };

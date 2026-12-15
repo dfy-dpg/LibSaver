@@ -13,6 +13,11 @@ let selectionDirty = false; // выбор правили здесь и ещё н
 let userChapters = [];
 let currentSlug = null;
 let translatorPriority = [];
+let titleTeams = [];
+let priorityOrderEdited = false;
+let autoTeamsAborted = false;
+let autoTeamsController = null;
+const episodeFetchPromises = new Map();
 // Поиск: индексы uniqueChapters, подходящие под запрос и «Только выбранные»; null - поиска нет, список как обычно
 let chapterFilter = null;
 const FILTER_LIMIT = 300; // найденных глав за раз: тысячи строк разом вешают окно
@@ -311,11 +316,16 @@ function extractBranches() {
       const branchId = ch.branchId === null ? 'null' : ch.branchId;
       const teamName = ch.branchTeamName || 'Основной перевод';
       const translatorKey = `${branchId}_unknown`;
-      if (!branches[translatorKey]) {
+      if (!branches[translatorKey] && !ch.teamsPending) {
         branches[translatorKey] = teamName;
       }
     }
   });
+  if (allChapters.some(ch => ch.teamsPending)) {
+    for (const branch of titleTeams) {
+      branches[getTranslatorKey(branch)] ||= getTranslatorName(branch);
+    }
+  }
 }
 
 // Переводы главы по id: индекс строится один раз на список глав, а не обходом всех глав для каждой (на тысячах глав это секунды)
@@ -340,7 +350,8 @@ function populateTranslators() {
   if (!card || !list) return;
   card.querySelector('h4').firstChild.textContent = uniqueChapters[0]?.episode ? 'Озвучка ' : 'Перевод ';
   updatePriorityList(list);
-  card.style.display = list.children.length > 1 ? '' : 'none';
+  const hasPending = allChapters.some(ch => ch.teamsPending);
+  card.style.display = list.children.length > 1 || (hasPending && list.children.length > 0) ? '' : 'none';
 }
 
 // Загружаем и применяем тему
@@ -360,9 +371,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   if (result.titleData && result.titleData[currentSlug]) {
     chapterBranchOverrides = result.titleData[currentSlug].chapterBranchOverrides || {};
     translatorPriority = result.titleData[currentSlug].translatorPriority || [];
+    titleTeams = result.titleData[currentSlug].titleTeams || [];
   } else {
     chapterBranchOverrides = {};
     translatorPriority = [];
+    titleTeams = [];
   }
   
   allChapters = [];
@@ -464,8 +477,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   // totalChapters уже обновлён выше из originalTitleData.metadata.totalChapters
   updateEditorChaptersCount(uniqueDisplayChapters.length);
   
-  // Инициализируем кнопку Очистить всё
+  // Запускаем тихую проверку озвучек в реальном времени (если остались непроверенные серии)
   initClearAllButton();
+  startAutoAnimeTeamsCheck();
 });
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
@@ -667,58 +681,76 @@ function renderChapterRow(container, ch, originalCh, globalIndex) {
     currentTranslatorKey = getTranslatorKey(ch.branches[0]);
   }
   
-  if (currentTranslatorKey && variants.has(currentTranslatorKey)) {
+  if (ch.teamsPending) {
+    currentTranslator = (currentTranslatorKey && branches[currentTranslatorKey]) || 'По приоритету';
+  } else if (currentTranslatorKey && variants.has(currentTranslatorKey)) {
     currentTranslator = variants.get(currentTranslatorKey);
   } else if (ch.branches && ch.branches[0]) {
     currentTranslator = getTranslatorName(ch.branches[0]);
   } else {
     currentTranslator = ch.branchTeamName || 'Основной перевод';
   }
-  
-  if (variants.size > 1) {
+
+  if (variants.size > 1 || ch.teamsPending) {
     const translatorSelect = document.createElement('div');
     translatorSelect.className = 'chapter-translator';
     translatorSelect.textContent = currentTranslator;
     translatorSelect.dataset.chapterId = ch.id;
-    
+
     const dropdown = document.createElement('div');
     dropdown.className = 'chapter-translator-dropdown';
     dropdown.style.display = 'none';
     dropdown.style.position = 'absolute';
     dropdown.style.zIndex = '1000';
-    
-    variants.forEach((name, translatorKey) => {
-      const option = document.createElement('div');
-      option.className = 'chapter-translator-option';
-      if (translatorKey === currentTranslatorKey) {
-        option.classList.add('selected');
-      }
-      option.textContent = name;
-      option.dataset.translatorKey = translatorKey;
-      option.addEventListener('click', (e) => {
-        e.stopPropagation();
-        selectionDirty = true; // перевод главы лежит и в копиях глав filteredChapters
-        chapterBranchOverrides[ch.id] = translatorKey;
-        notifyChanged();
-        translatorSelect.textContent = name;
-        dropdown.querySelectorAll('.chapter-translator-option').forEach(opt => opt.classList.remove('selected'));
-        option.classList.add('selected');
-        dropdown.style.display = 'none';
-      });
-      dropdown.appendChild(option);
-    });
-    
+
+    if (variants.size > 1) {
+      populateChapterDropdown(dropdown, translatorSelect, ch, variants, currentTranslatorKey);
+    }
+
     inputWrapper.appendChild(dropdown);
     inputWrapper.appendChild(translatorSelect);
-    
+
     const resizeObserver = new ResizeObserver(() => {
       const translatorWidth = translatorSelect.offsetWidth;
       input.style.paddingRight = (translatorWidth + 12) + 'px';
     });
     if (!episode) resizeObserver.observe(translatorSelect);
-    
-    translatorSelect.addEventListener('click', (e) => {
+
+    translatorSelect.addEventListener('click', async (e) => {
       e.stopPropagation();
+      if (ch.teamsPending) {
+        if (translatorSelect.dataset.loading === '1') return;
+        translatorSelect.dataset.loading = '1';
+        translatorSelect.textContent = 'Загрузка…';
+        try {
+          const loaded = autoTeamsController?.requestEpisode
+            ? await autoTeamsController.requestEpisode(ch)
+            : (await fetchAnimeEpisodeTeamsQueue({
+                episodes: [ch],
+                tabId: null,
+                fetchEpisode: (_tabId, episodeId) => fetchOneEpisodeTeams(episodeId),
+                onRateLimit: () => { translatorSelect.textContent = 'Пауза (429)…'; }
+              })).get(ch.id) || [];
+          await applyFetchedEpisodeTeams(new Map([[ch.id, loaded]]), { keepListOrder: true });
+          const fresh = getChapterVariantsById(ch.id);
+          if (fresh.size <= 1) {
+            dropdown.remove();
+            translatorSelect.classList.add('static');
+            translatorSelect.textContent = fresh.size === 1 ? [...fresh.values()][0] : 'Без озвучек';
+            return;
+          }
+          const pickedKey = pickChapterKey(ch, fresh);
+          translatorSelect.textContent = fresh.get(pickedKey) || [...fresh.values()][0];
+          populateChapterDropdown(dropdown, translatorSelect, ch, fresh, pickedKey);
+          openChapterDropdown(div, translatorSelect, dropdown);
+        } catch (err) {
+          translatorSelect.textContent = 'Ошибка · повторить';
+          console.error('[LibSaver] Не удалось получить озвучки серии:', err);
+        } finally {
+          delete translatorSelect.dataset.loading;
+        }
+        return;
+      }
       document.querySelectorAll('.chapter-translator-dropdown').forEach(dd => {
         if (dd !== dropdown) dd.style.display = 'none';
       });
@@ -726,15 +758,14 @@ function renderChapterRow(container, ch, originalCh, globalIndex) {
         dropdown.style.display = 'none';
         return;
       }
-      div.classList.add('menu-open');
-      dropdown.style.position = 'fixed';
-      dropdown.style.display = 'block';
-      // У нижних глав список открывается вверх, у правого края сдвигается влево - иначе он за краем окна
-      const rect = translatorSelect.getBoundingClientRect();
-      const fitsBelow = rect.bottom + 2 + dropdown.offsetHeight <= window.innerHeight;
-      dropdown.style.top = (fitsBelow ? rect.bottom + 2 : Math.max(0, rect.top - 2 - dropdown.offsetHeight)) + 'px';
-      dropdown.style.left = Math.max(0, Math.min(rect.left, window.innerWidth - dropdown.offsetWidth)) + 'px';
+      openChapterDropdown(div, translatorSelect, dropdown);
     });
+  } else if (episode) {
+    const translatorBadge = document.createElement('div');
+    translatorBadge.className = 'chapter-translator static';
+    translatorBadge.textContent = variants.size === 1 ? [...variants.values()][0] : 'Без озвучек';
+    translatorBadge.dataset.chapterId = ch.id;
+    inputWrapper.appendChild(translatorBadge);
   }
   
   (episode ? header : div).appendChild(inputWrapper);
@@ -998,6 +1029,10 @@ document.getElementById('btn-reset').addEventListener('click', () => {
   });
   
   translatorPriority = Object.keys(translatorCounts).sort((a, b) => translatorCounts[b] - translatorCounts[a]);
+  priorityOrderEdited = false;
+  if (translatorPriority.length === 0 && allChapters.some(ch => ch.teamsPending) && titleTeams.length > 0) {
+    translatorPriority = [...new Set(titleTeams.map(getTranslatorKey))];
+  }
   populateTranslators();
   
   // Применяем приоритет и обновляем DOM без полного рендера (сохраняет пагинацию)
@@ -1076,53 +1111,63 @@ function updatePriorityList(listElement) {
   
   const translatorCounts = {};
   const translatorNames = {};
-  
+  const hasPending = allChapters.some(ch => ch.teamsPending);
+
   allChapters.forEach(ch => {
     if (ch.branches && Array.isArray(ch.branches)) {
       ch.branches.forEach(branch => {
         const key = getTranslatorKey(branch);
         const name = getTranslatorName(branch);
-        
+
         if (!translatorCounts[key]) {
           translatorCounts[key] = 0;
         }
         translatorCounts[key]++;
-        
+
         if (!translatorNames[key]) {
           translatorNames[key] = name;
         }
       });
     }
   });
-  
+
+  if (hasPending && typeof titleTeams !== 'undefined' && Array.isArray(titleTeams)) {
+    for (const branch of titleTeams) {
+      const key = getTranslatorKey(branch);
+      if (!translatorNames[key]) translatorNames[key] = getTranslatorName(branch);
+      if (translatorCounts[key] === undefined) translatorCounts[key] = 0;
+    }
+  }
+
   let priorityList = [...translatorPriority];
   if (priorityList.length === 0) {
-    priorityList = Object.keys(translatorCounts).sort((a, b) => translatorCounts[b] - translatorCounts[a]);
+    priorityList = Object.keys(translatorNames).sort((a, b) => translatorCounts[b] - translatorCounts[a]);
     translatorPriority = priorityList;
   }
-  
-  Object.keys(translatorCounts).forEach(translatorKey => {
+
+  Object.keys(translatorNames).forEach(translatorKey => {
     if (!priorityList.includes(translatorKey)) {
       priorityList.push(translatorKey);
     }
   });
-  
-  priorityList = priorityList.filter(translatorKey => translatorCounts[translatorKey]);
+
+  priorityList = priorityList.filter(translatorKey => translatorKey in translatorNames);
   translatorPriority = priorityList;
-  
+
+  const unit = uniqueChapters[0]?.episode ? ' сер.' : ' гл.';
   priorityList.forEach((translatorKey, index) => {
     const item = document.createElement('div');
     item.className = 'translator-priority-item';
     item.dataset.translatorKey = translatorKey;
     item.dataset.index = index;
-    
+
     const name = document.createElement('span');
     name.className = 'translator-priority-name';
     name.textContent = translatorNames[translatorKey] || 'Основной перевод';
-    
+
     const count = document.createElement('span');
     count.className = 'translator-priority-count';
-    count.textContent = translatorCounts[translatorKey] + (uniqueChapters[0]?.episode ? ' сер.' : ' гл.');
+    count.textContent = (translatorCounts[translatorKey] || 0) + unit;
     
     const controls = document.createElement('div');
     controls.className = 'translator-priority-controls';
@@ -1160,6 +1205,7 @@ function updatePriorityList(listElement) {
 function moveTranslatorUp(listElement, item) {
   const prevItem = item.previousElementSibling;
   if (prevItem) {
+    priorityOrderEdited = true;
     listElement.insertBefore(item, prevItem);
     updateButtonStates(listElement);
     updatePriorityFromList(listElement);
@@ -1169,6 +1215,7 @@ function moveTranslatorUp(listElement, item) {
 function moveTranslatorDown(listElement, item) {
   const nextItem = item.nextElementSibling;
   if (nextItem) {
+    priorityOrderEdited = true;
     listElement.insertBefore(nextItem, item);
     updateButtonStates(listElement);
     updatePriorityFromList(listElement);
@@ -1347,6 +1394,11 @@ function updateChapterDom(uniqueDisplayChapters) {
     // Обновляем текст переводчика
     const translatorSelect = document.querySelector(`.chapter-translator[data-chapter-id="${displayCh.id}"]`);
     if (translatorSelect) {
+      if (displayCh.teamsPending) {
+        const key = chapterBranchOverrides[displayCh.id];
+        translatorSelect.textContent = (key && branches[key]) || 'По приоритету';
+        return;
+      }
       const variants = getChapterVariantsById(displayCh.id);
 
       // Вычисляем currentTranslatorKey так же как при рендере
@@ -1386,5 +1438,234 @@ function updateChapterDom(uniqueDisplayChapters) {
         });
       }
     }
+  });
+}
+
+function populateChapterDropdown(dropdown, translatorSelect, ch, variants, currentTranslatorKey) {
+  dropdown.replaceChildren();
+  variants.forEach((name, translatorKey) => {
+    const option = document.createElement('div');
+    option.className = 'chapter-translator-option';
+    if (translatorKey === currentTranslatorKey) {
+      option.classList.add('selected');
+    }
+    option.textContent = name;
+    option.dataset.translatorKey = translatorKey;
+    option.addEventListener('click', (e) => {
+      e.stopPropagation();
+      selectionDirty = true; // перевод главы лежит и в копиях глав filteredChapters
+      chapterBranchOverrides[ch.id] = translatorKey;
+      notifyChanged();
+      translatorSelect.textContent = name;
+      dropdown.querySelectorAll('.chapter-translator-option').forEach(opt => opt.classList.remove('selected'));
+      option.classList.add('selected');
+      dropdown.style.display = 'none';
+    });
+    dropdown.appendChild(option);
+  });
+}
+
+function openChapterDropdown(div, translatorSelect, dropdown) {
+  document.querySelectorAll('.chapter-translator-dropdown').forEach(dd => {
+    if (dd !== dropdown) dd.style.display = 'none';
+  });
+  div.classList.add('menu-open');
+  dropdown.style.position = 'fixed';
+  dropdown.style.display = 'block';
+  // У нижних глав список открывается вверх, у правого края сдвигается влево - иначе он за краем окна
+  const rect = translatorSelect.getBoundingClientRect();
+  const fitsBelow = rect.bottom + 2 + dropdown.offsetHeight <= window.innerHeight;
+  dropdown.style.top = (fitsBelow ? rect.bottom + 2 : Math.max(0, rect.top - 2 - dropdown.offsetHeight)) + 'px';
+  dropdown.style.left = Math.max(0, Math.min(rect.left, window.innerWidth - dropdown.offsetWidth)) + 'px';
+}
+
+function pickChapterKey(ch, variants) {
+  const override = chapterBranchOverrides[ch.id];
+  if (override && variants.has(override)) return override;
+  for (const key of translatorPriority) {
+    if (variants.has(key)) return key;
+  }
+  return ch.branches?.[0] ? getTranslatorKey(ch.branches[0]) : null;
+}
+
+function fetchOneEpisodeTeams(episodeId) {
+  let pending = episodeFetchPromises.get(episodeId);
+  if (!pending) {
+    pending = loadAnimeEpisodeTeams(null, episodeId).finally(() => episodeFetchPromises.delete(episodeId));
+    episodeFetchPromises.set(episodeId, pending);
+  }
+  return pending;
+}
+
+function countKnownTranslators() {
+  const counts = {};
+  for (const ch of allChapters) {
+    if (!Array.isArray(ch.branches)) continue;
+    for (const branch of ch.branches) {
+      const key = getTranslatorKey(branch);
+      counts[key] = (counts[key] || 0) + 1;
+    }
+  }
+  return counts;
+}
+
+function updateTranslatorHeaderStatus(done, total, paused429 = false) {
+  const label = document.querySelector('#translator-card h4 span');
+  if (!label) return;
+  if (total > 0 && done < total) {
+    label.textContent = paused429 ? `пауза (429) · ${done} из ${total}` : `проверяю ${done} из ${total}`;
+  } else {
+    label.textContent = 'приоритет';
+  }
+}
+
+function updatePriorityCountsInPlace() {
+  const counts = countKnownTranslators();
+  const unit = uniqueChapters[0]?.episode ? ' сер.' : ' гл.';
+  document.querySelectorAll('#translator-list .translator-priority-item').forEach(item => {
+    const countEl = item.querySelector('.translator-priority-count');
+    if (countEl) countEl.textContent = (counts[item.dataset.translatorKey] || 0) + unit;
+  });
+}
+
+function updateEpisodeRowInPlace(chapter) {
+  const select = document.querySelector(`.chapter-translator[data-chapter-id="${chapter.id}"]`);
+  if (!select || select.dataset.loading === '1') return;
+  const dropdown = select.previousElementSibling?.classList?.contains('chapter-translator-dropdown') ? select.previousElementSibling : null;
+  if (dropdown && dropdown.style.display !== 'none' && dropdown.style.display !== '') return; // пользователь сам открыл список
+
+  const variants = getChapterVariantsById(chapter.id);
+  if (variants.size <= 1) {
+    dropdown?.remove();
+    select.classList.add('static');
+    select.textContent = variants.size === 1 ? [...variants.values()][0] : 'Без озвучек';
+    return;
+  }
+  const pickedKey = pickChapterKey(chapter, variants);
+  select.classList.remove('static');
+  select.textContent = variants.get(pickedKey) || [...variants.values()][0];
+  if (dropdown) populateChapterDropdown(dropdown, select, chapter, variants, pickedKey);
+}
+
+async function applyFetchedEpisodeTeams(branchesById, { keepListOrder = false } = {}) {
+  for (const ch of allChapters) {
+    if (!branchesById.has(ch.id)) continue;
+    ch.branches = branchesById.get(ch.id);
+    delete ch.teamsPending;
+  }
+  variantsIndex = { chapters: null, byId: new Map() };
+  applyTranslatorPriority(allChapters, translatorPriority, chapterBranchOverrides, titleTeams);
+  extractBranches();
+  if (keepListOrder) {
+    updatePriorityCountsInPlace();
+    for (const id of branchesById.keys()) {
+      const ch = uniqueChapters.find(item => item.id === id);
+      if (ch) updateEpisodeRowInPlace(ch);
+    }
+  } else {
+    populateTranslators();
+    for (const id of branchesById.keys()) {
+      const ch = uniqueChapters.find(item => item.id === id);
+      if (ch) updateEpisodeRowInPlace(ch);
+    }
+  }
+  if (currentSlug) {
+    await updateTitleStore(['titleData'], currentSlug, ({ titleData }) => {
+      const title = titleData[currentSlug];
+      if (!title?.chapters) return;
+      for (const ch of title.chapters) {
+        if (!branchesById.has(ch.id)) continue;
+        ch.branches = branchesById.get(ch.id);
+        delete ch.teamsPending;
+      }
+      applyTranslatorPriority(title.chapters, translatorPriority, chapterBranchOverrides, titleTeams);
+      title.chapterBranchOverrides = chapterBranchOverrides;
+      title.translatorPriority = translatorPriority;
+      if (Array.isArray(title.filteredChapters)) {
+        applySelectionToTitle(title, title.chapters, uniqueChapters.filter(c => chosenIds.has(c.id)).map(c => c.id));
+      }
+    });
+  }
+}
+
+function startAutoAnimeTeamsCheck() {
+  const pendingAll = uniqueChapters.filter(ch => ch.teamsPending);
+  if (!pendingAll.length) {
+    updateTranslatorHeaderStatus(0, 0);
+    return;
+  }
+  const total = uniqueChapters.length;
+  const doneBase = total - pendingAll.length;
+  let checkedNow = 0;
+  const pendingSelected = pendingAll.filter(ch => chosenIds.has(ch.id));
+  const pendingRest = pendingAll.filter(ch => !chosenIds.has(ch.id));
+  const ordered = [...pendingSelected, ...pendingRest];
+  const unsaved = new Map();
+  let flushing = Promise.resolve();
+
+  const flushUnsaved = () => {
+    if (!unsaved.size) return flushing;
+    const batch = new Map(unsaved);
+    unsaved.clear();
+    flushing = flushing.then(() => applyFetchedEpisodeTeams(batch, { keepListOrder: true })).catch(err => {
+      console.error('[LibSaver] Не удалось сохранить озвучки серий:', err);
+    });
+    return flushing;
+  };
+
+  window.addEventListener('pagehide', () => {
+    autoTeamsAborted = true;
+    flushUnsaved();
+  });
+
+  updateTranslatorHeaderStatus(doneBase, total, false);
+  const controller = {};
+  autoTeamsController = controller;
+  fetchAnimeEpisodeTeamsQueue({
+    episodes: ordered,
+    tabId: null,
+    controller,
+    fetchEpisode: (_tabId, episodeId) => {
+      const target = uniqueChapters.find(item => item.id === episodeId);
+      if (target && !target.teamsPending) return Promise.resolve(target.branches || []);
+      return fetchOneEpisodeTeams(episodeId);
+    },
+    isAborted: () => autoTeamsAborted,
+    onRateLimit: () => {
+      updateTranslatorHeaderStatus(doneBase + checkedNow, total, true);
+    },
+    onEpisode: async (episode, loaded) => {
+      if (autoTeamsAborted) return;
+      checkedNow++;
+      for (const ch of allChapters) {
+        if (ch.id === episode.id) {
+          ch.branches = loaded;
+          delete ch.teamsPending;
+        }
+      }
+      variantsIndex = { chapters: null, byId: new Map() };
+      extractBranches();
+      updateEpisodeRowInPlace(episode);
+      updatePriorityCountsInPlace();
+      updateTranslatorHeaderStatus(doneBase + checkedNow, total, false);
+      unsaved.set(episode.id, loaded);
+      if (unsaved.size >= 10) await flushUnsaved();
+    }
+  }).then(async () => {
+    autoTeamsController = null;
+    await flushUnsaved();
+    if (autoTeamsAborted) return;
+    if (!allChapters.some(ch => ch.teamsPending)) {
+      if (!priorityOrderEdited) {
+        const counts = countKnownTranslators();
+        translatorPriority = Object.keys(counts).sort((a, b) => counts[b] - counts[a]);
+      }
+      await applyFetchedEpisodeTeams(new Map(), { keepListOrder: false });
+      updateTranslatorHeaderStatus(total, total, false);
+      updateChapterDom(uniqueChapters);
+    }
+  }).catch(err => {
+    autoTeamsController = null;
+    console.error('[LibSaver] Ошибка фоновой проверки озвучек:', err);
   });
 }

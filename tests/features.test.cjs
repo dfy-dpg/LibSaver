@@ -515,3 +515,87 @@ test('rules.json prioritizes cover.cdnlibs.org over cdnlibs.org and includes Ani
     assert.equal(rule.action.requestHeaders.find(h => h.header === 'Referer')?.value, 'https://animelib.org/');
   }
 });
+
+test('populateTranslators shows clean 0 сер. counts (no ?) while AnimeLIB episodes have teamsPending', () => {
+  const created = [];
+  const list = {
+    children: [],
+    _innerHTML: '',
+    get innerHTML() { return this._innerHTML; },
+    set innerHTML(val) { this._innerHTML = val; if (val === '') this.children = []; },
+    appendChild(child) { this.children.push(child); return child; },
+    querySelectorAll() { return []; }
+  };
+  const card = { style: { display: 'none' }, querySelector: sel => sel === 'h4' ? { firstChild: { textContent: '' } } : null };
+  const ctx = vm.createContext({
+    console,
+    document: {
+      getElementById(id) {
+        return { 'translator-card': card, 'translator-list': list }[id] || null;
+      },
+      createElement() {
+        const el = {
+          className: '', dataset: {}, textContent: '', children: [], style: {},
+          addEventListener() {}, appendChild(child) { this.children.push(child); return child; },
+          querySelector() { return null; }, querySelectorAll() { return []; }
+        };
+        created.push(el);
+        return el;
+      }
+    }
+  });
+  vm.runInContext(source('src/core/chapter-range.js'), ctx);
+  for (const fn of ['updateButtonStates', 'updatePriorityList', 'populateTranslators']) {
+    vm.runInContext(functionSource('src/editors/chapters.js', fn), ctx);
+  }
+  ctx.uniqueChapters = [{ id: 1, episode: true, teamsPending: true }, { id: 2, episode: true, teamsPending: true }];
+  ctx.allChapters = ctx.uniqueChapters;
+  ctx.titleTeams = [
+    { branch_id: 10, teams: [{ id: 10, name: 'AniDUB' }] },
+    { branch_id: 20, teams: [{ id: 20, name: 'SHIZA' }] }
+  ];
+  ctx.translatorPriority = [];
+  ctx.populateTranslators();
+  assert.equal(card.style.display, '');
+  const counts = list.children.map(item => item.children[1].textContent);
+  assert.deepEqual(counts, ['0 сер.', '0 сер.']);
+  assert.doesNotMatch(source('src/html/chapters.html'), /btn-check-anime-teams/);
+});
+
+test('fetchAnimeEpisodeTeamsQueue switches to gentle pacing on > 72 episodes and slows down/retries cleanly on HTTP 429', async () => {
+  const realSetTimeout = setTimeout;
+  let fakeNow = 100000;
+  const ctx = vm.createContext({
+    console,
+    Date: { now: () => fakeNow },
+    setTimeout: (fn, ms = 0) => realSetTimeout(() => { fakeNow += Math.max(1, ms); fn(); }, 0),
+    siteKeyOfTab: async () => 'animelib',
+    pageCall: async () => ({ success: true, data: {} })
+  });
+  vm.runInContext(source('src/core/api.js'), ctx);
+  const eps = Array.from({ length: 75 }, (_, i) => ({ id: i + 1 }));
+  const seen = new Map();
+  let hits429 = 0;
+  let rateLimitNotified = 0;
+  const controller = {};
+  const loadedPromise = ctx.fetchAnimeEpisodeTeamsQueue({
+    episodes: eps,
+    controller,
+    fetchEpisode: async (_tabId, id) => {
+      const n = (seen.get(id) || 0) + 1;
+      seen.set(id, n);
+      if (id === 3 && n === 1) {
+        hits429++;
+        throw Object.assign(new Error('HTTP 429'), { status: 429, retryAfter: 1 });
+      }
+      return [{ branch_id: id, teams: [{ id: 1, name: 'T' }] }];
+    },
+    onRateLimit: () => { rateLimitNotified++; }
+  });
+  const urgent = await controller.requestEpisode({ id: 74 });
+  assert.equal(urgent[0].branch_id, 74);
+  const loaded = await loadedPromise;
+  assert.equal(hits429, 1);
+  assert.equal(rateLimitNotified, 1);
+  assert.equal(loaded.size, 75);
+});
