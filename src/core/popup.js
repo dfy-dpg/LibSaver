@@ -89,8 +89,20 @@ async function loadTitle() {
   } else if (!isTitlePage(url)) {
     showMessage('Перейдите на главную страницу нужного тайтла.', false, 'no_title');
   } else {
-    // Страница тайтла открыта до установки или обновления расширения: скрипта сайта в ней ещё нет
-    showMessage('Не удалось открыть окно LibSaver. Перезагрузите страницу.', true, 'chapters_error');
+    // Страница тайтла открыта до установки или обновления расширения — либо в Firefox не выдан доступ к сайтам
+    let hasSitePermission = true;
+    if (typeof chrome.permissions?.contains === 'function') {
+      try {
+        hasSitePermission = await chrome.permissions.contains({ origins: [`${new URL(url).origin}/*`] });
+      } catch (e) { /* игнорируем ошибку проверки разрешений */ }
+    }
+    showMessage(
+      hasSitePermission
+        ? 'Не удалось открыть окно LibSaver. Перезагрузите страницу.'
+        : 'Нет доступа к сайту. Включите доступ к сайтам в about:addons → LibSaver → «Разрешения» и перезагрузите страницу.',
+      true,
+      'chapters_error'
+    );
   }
 }
 

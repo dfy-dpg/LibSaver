@@ -1260,16 +1260,26 @@ async function checkForUpdates() {
 
 // Отображение размера storage
 async function updateStorageSizeDisplay() {
+  const display = document.getElementById('storage-size-display');
+  // Firefox поддержал storage.local.getBytesInUse только с 144 версии (минимальная в манифесте — 128)
+  if (typeof chrome.storage?.local?.getBytesInUse !== 'function') {
+    if (display) {
+      display.textContent = 'не поддерживается';
+    }
+    return;
+  }
   try {
     const bytes = await new Promise((resolve) => {
       chrome.storage.local.getBytesInUse(null, resolve);
     });
     const mb = (bytes / (1024 * 1024)).toFixed(2);
-    const display = document.getElementById('storage-size-display');
     if (display) {
       display.textContent = `${mb} MB`;
     }
   } catch (error) {
+    if (display) {
+      display.textContent = 'недоступно';
+    }
     console.error('Ошибка при получении размера storage:', error);
   }
 }

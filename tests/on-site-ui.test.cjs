@@ -627,7 +627,7 @@ test('firefoxManifest: background page instead of the service worker, gecko id, 
   assert.deepEqual(manifest.background, { page: 'engine/background-firefox.html' });
   assert.ok(fs.existsSync(path.join(root, 'src', manifest.background.page)));
   assert.equal(manifest.browser_specific_settings.gecko.id, 'libsaver@libsaver');
-  assert.deepEqual(manifest.browser_specific_settings, { gecko: { id: 'libsaver@libsaver', strict_min_version: '128.0', data_collection_permissions: { required: ['none'] } }, gecko_android: { strict_min_version: '128.0' } });
+  assert.deepEqual(manifest.browser_specific_settings, { gecko: { id: 'libsaver@libsaver', strict_min_version: '140.0', data_collection_permissions: { required: ['none'] } }, gecko_android: { strict_min_version: '142.0' } });
   assert.equal(manifest.permissions.includes('offscreen'), false);
   assert.equal(manifest.permissions.includes('system.display'), false);
   assert.deepEqual(manifest.permissions, chromeManifest.permissions.filter(permission => permission !== 'offscreen' && permission !== 'system.display'));
@@ -3945,4 +3945,82 @@ test('clicking Скачать stops background work and flushes pending autosave
   await page.settle();
   assert.deepEqual(events, ['stopBg', 'flushSave', 'snapshot:true']);
   assert.match(functionSource('src/editors/chapters.js', 'saveChapters'), /priorityTimer !== null/);
+});
+
+test('Firefox compatibility: missing getBytesInUse, missing site permissions in popup, ruleset error recovery, and CSS fallbacks', async () => {
+  // 1. Firefox 128–143: storage.local.getBytesInUse появился только в 144 — надпись не зависает на «Загрузка...»
+  const display = { textContent: 'Загрузка...' };
+  const sCtx = vm.createContext({
+    document: { getElementById: id => (id === 'storage-size-display' ? display : null) },
+    chrome: { storage: { local: {} } },
+    console
+  });
+  vm.runInContext(functionSource('src/core/settings.js', 'updateStorageSizeDisplay'), sCtx);
+  await sCtx.updateStorageSizeDisplay();
+  assert.equal(display.textContent, 'не поддерживается');
+
+  // 2. Firefox MV3 без выданных разрешений на сайты: popup подсказывает про about:addons → «Разрешения»
+  const noPerm = popupPage({ url: 'https://ranobelib.me/ru/book/7--y', panelOpens: false });
+  noPerm.ctx.chrome.permissions = { contains: async () => false };
+  await noPerm.ctx.loadTitle();
+  assert.match(noPerm.element('error-text').textContent, /about:addons/);
+  assert.equal(noPerm.shown('btn-reload-page'), true);
+
+  // 3. Ошибка declarativeNetRequest.updateEnabledRulesets в onInstalled не срывает перезагрузку вкладок и очередь
+  let onInstalledFn = null;
+  let resumed = 0;
+  let reloaded = 0;
+  const bgCtx = vm.createContext({
+    console: { warn() {}, log() {} },
+    chrome: {
+      declarativeNetRequest: { updateEnabledRulesets: async () => { throw new Error('dnr fail'); } },
+      runtime: { onInstalled: { addListener: fn => { onInstalledFn = fn; } } }
+    },
+    reloadTitleTabs: async () => { reloaded++; },
+    resumeSavedQueue: async () => { resumed++; }
+  });
+  vm.runInContext(between('src/background.js', 'chrome.runtime.onInstalled.addListener(', '\nchrome.runtime.onStartup'), bgCtx);
+  await onInstalledFn();
+  assert.deepEqual([reloaded, resumed], [1, 1]);
+
+  // 4. Стили Firefox: тонкий скроллбар только для Gecko и высота 100dvh для мобильных
+  assert.match(source('src/css/common.css'), /@supports \(-moz-appearance: none\)[\s\S]*scrollbar-width:\s*thin/);
+  assert.match(source('src/css/site-ui.css'), /height:\s*100dvh;/);
+
+  // 5. Если downloads.download упал уже после сборки файла (например, на Firefox Android),
+  // движок отдаёт blob-ссылку saveUrl и карточка ошибки показывает кнопку «Сохранить файл» (saveLocal)
+  const view = viewContext();
+  const regularError = view.renderQueueItem(queueItem({ status: 'error', error: 'HTTP 404', hasLog: true }));
+  assert.deepEqual(cmds(regularError), ['log', 'remove']);
+  const saveErrorCard = view.renderQueueItem(queueItem({ status: 'error', error: 'Ошибка загрузки', hasLog: true, saveUrl: 'blob:moz-extension://1/2', saveFilename: 'Book.epub' }));
+  assert.deepEqual(cmds(saveErrorCard), ['log', 'saveLocal', 'remove']);
+  assert.equal(cmds(view.renderQueueItem(queueItem({ status: 'error', saveUrl: 'https://evil.example/a.exe' }))).includes('saveLocal'), false);
+
+  // Проверка движка: ошибка chrome.downloads.download выставляет saveUrl и saveFilename в состоянии очереди
+  let onConn = null;
+  const engCtx = {
+    console, structuredClone, Date, Blob,
+    URL: { createObjectURL: () => 'blob:moz-extension://1/book', revokeObjectURL() {} },
+    setTimeout: fn => { setImmediate(fn); return 1; },
+    clearTimeout() {},
+    findSiteTab: async () => 1,
+    setNoTabHandler() {},
+    setDownloadListener() {},
+    downloadControl: { pause() {}, resume() {}, retry() {}, skip() {}, setSpeedMode() {}, cancel() {} },
+    startDownload: async () => ({ blob: {}, filename: 'Book.epub', completeChapters: [] }),
+    chrome: {
+      downloads: { download: async () => { throw new Error('blob unsupported'); } },
+      runtime: { onConnect: { addListener: fn => { onConn = fn; } }, sendMessage: async () => ({}) }
+    }
+  };
+  vm.createContext(engCtx);
+  vm.runInContext(source('src/engine/queue.js') + source('src/engine/engine.js'), engCtx);
+  const engPort = { name: 'libsaver-engine', posted: [], postMessage: m => engPort.posted.push(JSON.parse(JSON.stringify(m))), onMessage: { addListener: fn => { engPort.send = fn; } }, onDisconnect: { addListener() {} } };
+  onConn(engPort);
+  engPort.send({ cmd: 'enqueue', snapshot: { id: 'fail1', slug: 's1', siteKey: 'ranobelib', title: 'Book', downloadData: { selectedFormat: 'epub', chapters: [{ id: 1 }], selectedChapterIds: [1] } } });
+  await new Promise(resolve => setTimeout(resolve, 30));
+  const lastErrState = engPort.posted.filter(m => m.type === 'state').at(-1).state.items[0];
+  assert.equal(lastErrState.status, 'error');
+  assert.equal(lastErrState.saveUrl, 'blob:moz-extension://1/book');
+  assert.equal(lastErrState.saveFilename, 'Book.epub');
 });

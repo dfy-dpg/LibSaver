@@ -235,9 +235,13 @@ async function reloadTitleTabs() {
 
 chrome.runtime.onInstalled.addListener(async () => {
   // Включаем declarativeNetRequest rules для manga CDN
-  await chrome.declarativeNetRequest.updateEnabledRulesets({
-    enableRulesetIds: ['manga_headers']
-  });
+  try {
+    await chrome.declarativeNetRequest?.updateEnabledRulesets?.({
+      enableRulesetIds: ['manga_headers']
+    });
+  } catch (e) {
+    console.warn('[LibSaver] Правила заголовков:', e.message);
+  }
   await reloadTitleTabs();
   await resumeSavedQueue();
 });

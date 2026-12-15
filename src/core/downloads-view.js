@@ -17,6 +17,7 @@ const COMMAND_BUTTONS = {
   skip: ['fa-forward-step', 'Пропустить'],
   cancel: ['fa-xmark', 'Отменить'],
   saveAgain: ['fa-download', 'Сохранить файл ещё раз'],
+  saveLocal: ['fa-download', 'Сохранить файл'],
   log: ['fa-circle-info', 'Логи'],
   remove: ['fa-trash', 'Убрать из очереди']
 };
@@ -28,7 +29,7 @@ const STATUS_COMMANDS = {
   'waiting-tab': ['cancel'],
   'waiting-decision': ['retry', 'skip', 'cancel'],
   done: ['log', 'saveAgain', 'remove'],
-  error: ['log', 'remove'],
+  error: ['log', 'saveLocal', 'remove'],
   canceled: ['log', 'remove']
 };
 
@@ -106,7 +107,12 @@ function renderQueueItem(item, stats) {
   const percent = total ? Math.min(100, Math.round(((current + part) / total) * 100)) : 0;
   // Файл готового тайтла движок держит только у последнего (canSaveAgain): у остальных пересохранять нечего
   // Лог есть у тайтла, который начинал качаться (hasLog): отменённый в очереди его не имеет
-  const commands = (STATUS_COMMANDS[item.status] || []).filter(command => (command !== 'saveAgain' || item.canSaveAgain) && (command !== 'log' || item.hasLog));
+  // Кнопка «Сохранить файл» (saveLocal) на ошибке появляется только когда файл собран, но chrome.downloads.download не сработал (актуально для Android)
+  const commands = (STATUS_COMMANDS[item.status] || []).filter(command =>
+    (command !== 'saveAgain' || item.canSaveAgain) &&
+    (command !== 'saveLocal' || (typeof item.saveUrl === 'string' && item.saveUrl.startsWith('blob:'))) &&
+    (command !== 'log' || item.hasLog)
+  );
   const buttons = commands.map(command => renderCommandButton(command, item.id)).join('');
   return `<div class="dl-item dl-${escapeHtml(item.status)}">` +
     `<div class="dl-item-head"><span class="dl-item-title">${escapeHtml(item.title)}</span><span class="dl-format">${escapeHtml(String(item.format ?? '').toUpperCase())}</span></div>` +
@@ -357,7 +363,20 @@ async function initDownloadsView() {
       return;
     }
     const button = event.target.closest('[data-cmd]');
-    if (button && enginePort) sendCommand(button.dataset.cmd, button.dataset.id);
+    if (!button) return;
+    if (button.dataset.cmd === 'saveLocal') {
+      const item = lastState?.items?.find(entry => entry.id === button.dataset.id);
+      if (typeof item?.saveUrl === 'string' && item.saveUrl.startsWith('blob:')) {
+        const link = document.createElement('a');
+        link.href = item.saveUrl;
+        link.download = item.saveFilename || 'LibSaver';
+        document.body.append(link);
+        link.click();
+        link.remove();
+      }
+      return;
+    }
+    if (enginePort) sendCommand(button.dataset.cmd, button.dataset.id);
   });
 
   for (const [id, name] of [['dl-tab-queue', 'queue'], ['dl-tab-history', 'history']]) {

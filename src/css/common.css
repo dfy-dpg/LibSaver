@@ -129,6 +129,14 @@ body.no-transition *::after,
   background: transparent;
 }
 
+/* Тонкий скроллбар для Firefox (в Chromium правило не действует, визуал остаётся прежним) */
+@supports (-moz-appearance: none) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-hover) transparent;
+  }
+}
+
 /* Стили для disabled чекбоксов */
 input[type="checkbox"]:disabled {
   opacity: 0.6;

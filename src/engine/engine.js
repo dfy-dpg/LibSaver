@@ -30,7 +30,13 @@ function post(port, message) {
 }
 
 const currentState = () => ({
-  items: queue.items().map(item => ({ ...item, canSaveAgain: item.id === lastFile?.id || undefined, hasLog: titleLogs.get(item.id)?.length > 0 || undefined })),
+  items: queue.items().map(item => ({
+    ...item,
+    canSaveAgain: item.id === lastFile?.id || undefined,
+    saveUrl: item.id === lastFile?.id && lastFile.saveFailed ? lastFile.url : undefined,
+    saveFilename: item.id === lastFile?.id && lastFile.saveFailed ? lastFile.filename : undefined,
+    hasLog: titleLogs.get(item.id)?.length > 0 || undefined
+  })),
   stats,
   logTail
 });
@@ -184,8 +190,13 @@ async function runTitle(item, snapshot) {
         const extraUrls = createdUrls.slice();
         createdUrls.push(url);
         // Держим ссылки на все части до конца загрузки (Chrome читает blob после start downloads.download); «Сохранить ещё раз» — только для одного файла
-        lastFile = { id: parts.length > 1 ? null : item.id, url, extraUrls, filename: name };
-        await saveFile(url, name);
+        lastFile = { id: parts.length > 1 ? null : item.id, url, extraUrls, filename: name, saveFailed: false };
+        try {
+          await saveFile(url, name);
+        } catch (saveError) {
+          if (lastFile?.id === item.id) lastFile.saveFailed = true;
+          throw saveError;
+        }
         names.push(name);
         await markDownloaded(snapshot.slug, completeChapters);
       }
