@@ -938,6 +938,11 @@ function saveCurrentPageChanges() {
 // Сохранение глав (автосохранение, enableAutosave)
 async function saveChapters() {
   if (allChapters.length === 0) return; // главы не загружены: не затираем сохранённые пустым списком
+  if (typeof priorityTimer !== 'undefined' && priorityTimer !== null) {
+    clearTimeout(priorityTimer);
+    priorityTimer = null;
+    applyTranslatorPriorityToEditor(true, false, true);
+  }
   const inputs = document.querySelectorAll('.chapter-input');
   const uniqueDisplayChapters = getUniqueChapters(displayChapters);
   const uniqueAllChapters = getUniqueChapters(allChapters);
@@ -1581,8 +1586,11 @@ async function applyFetchedEpisodeTeams(branchesById, { keepListOrder = false } 
       applyTranslatorPriority(title.chapters, translatorPriority, chapterBranchOverrides, titleTeams);
       title.chapterBranchOverrides = chapterBranchOverrides;
       title.translatorPriority = translatorPriority;
-      if (Array.isArray(title.filteredChapters)) {
+      if (selectionDirty) {
         applySelectionToTitle(title, title.chapters, uniqueChapters.filter(c => chosenIds.has(c.id)).map(c => c.id));
+      } else if (Array.isArray(title.filteredChapters)) {
+        const byId = new Map(title.chapters.map(c => [c.id, c]));
+        title.filteredChapters = title.filteredChapters.map(c => byId.get(c.id) || c);
       }
     });
   }
@@ -1613,10 +1621,14 @@ function startAutoAnimeTeamsCheck() {
     return flushing;
   };
 
-  window.addEventListener('pagehide', () => {
+  const stopBackgroundCheck = () => {
     autoTeamsAborted = true;
     flushUnsaved();
-  });
+  };
+  if (typeof window !== 'undefined') {
+    window.__libsaverStopBackgroundWork = stopBackgroundCheck;
+    window.addEventListener('pagehide', stopBackgroundCheck);
+  }
 
   updateTranslatorHeaderStatus(doneBase, total, false);
   const controller = {};

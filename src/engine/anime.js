@@ -498,7 +498,29 @@ function createVideoMeter(episodeCount, now = () => Date.now()) {
   };
 }
 
-// Серии снимка по очереди. hooks: { log(line, isError), progress(done, total, part), stats(строки), isCanceled(), save(url, name, folder) }
+async function waitCancelable(ms, stop) {
+  for (let left = ms; left > 0; left -= 250) {
+    stop();
+    await new Promise(resolve => setTimeout(resolve, Math.min(250, left)));
+  }
+  stop();
+}
+
+async function animeApiRetry(tabId, path, stop, hooks) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    stop();
+    const res = await pageCall('animelib', 'animeApi', [path], tabId);
+    stop();
+    if (res?.success) return res;
+    const retryable = res?.status === 429 || (res?.status >= 500 && res?.status < 600);
+    if (!retryable || attempt === 3) return res;
+    const wait = Math.min(20000, Math.max((res.retryAfter || 0) * 1000, 3000 * (2 ** attempt)));
+    hooks?.log?.(`Лимит запросов AnimeLIB (${res.status}), жду ${Math.ceil(wait / 1000)} с…`);
+    await waitCancelable(wait, stop);
+  }
+}
+
+// Серии снимка по очереди. hooks: { log(line, isError), progress(done, total, part), stats(строки), isCanceled(), save(url, name, folder), onEpisodeDone(chapter) }
 async function downloadAnime(snapshot, hooks) {
   const data = snapshot.downloadData;
   const metadata = data.metadata || {};
@@ -523,7 +545,7 @@ async function downloadAnime(snapshot, hooks) {
     stop();
     const label = `Сезон ${episode.volume}. Серия ${episode.number}${episode.name ? '. ' + episode.name : ''}`;
     try {
-      const details = await pageCall('animelib', 'animeApi', [`/api/episodes/${encodeURIComponent(episode.id)}`], data.tabId);
+      const details = await animeApiRetry(data.tabId, `/api/episodes/${encodeURIComponent(episode.id)}`, stop, hooks);
       if (!details?.success) throw new Error(details?.error || 'нет ответа API');
       stop();
       // Озвучка, выбранная для серии в редакторе глав (ключ «branch_team»), затем общий список приоритета озвучек, затем исходная команда серии
@@ -552,11 +574,12 @@ async function downloadAnime(snapshot, hooks) {
       }
       if (isAnimelibPlayer(player) && videoServers === null) {
         try {
-          const constants = await pageCall('animelib', 'animeApi', ['/api/constants?fields[]=videoServers'], data.tabId);
+          const constants = await animeApiRetry(data.tabId, '/api/constants?fields[]=videoServers', stop, hooks);
           videoServers = Array.isArray(constants?.data?.videoServers) && constants.data.videoServers.length
             ? constants.data.videoServers
             : DEFAULT_ANIME_VIDEO_SERVERS;
-        } catch {
+        } catch (e) {
+          if (e.canceled) throw e;
           videoServers = DEFAULT_ANIME_VIDEO_SERVERS;
         }
       }
@@ -586,7 +609,9 @@ async function downloadAnime(snapshot, hooks) {
       }
       const subsSaved = await saveEpisodeSubtitles(video.subtitles, baseName, folder, hooks, stop);
       saved++;
-      completeChapters.push({ volume: episode.volume, number: episode.number });
+      const doneEpisode = { volume: episode.volume, number: episode.number };
+      completeChapters.push(doneEpisode);
+      await hooks.onEpisodeDone?.(doneEpisode);
       const playerTag = isAnimelibPlayer(player) ? 'AnimeLIB' : 'Kodik';
       const subsTag = subsSaved ? `, субтитры (${subsSaved})` : '';
       hooks.log(`${label} - ${player.team?.name || 'без команды'} [${playerTag}], ${video.quality}p, ${(file.size / 1048576).toFixed(0)} МБ${subsTag}: сохранена`);
@@ -595,7 +620,7 @@ async function downloadAnime(snapshot, hooks) {
       hooks.log(`${label}: пропущена (${e.message})`, true);
     }
     hooks.progress(index + 1, episodes.length, 0);
-    if (index < episodes.length - 1) await new Promise(resolve => setTimeout(resolve, ANIME_EPISODE_PAUSE_MS));
+    if (index < episodes.length - 1) await waitCancelable(ANIME_EPISODE_PAUSE_MS, stop);
   }
   if (!saved) throw new Error('Ни одна серия не скачана: подробности в журнале');
   hooks.progress(saved, episodes.length, 0); // меньше выбранного - «Готово с пропусками» в списке загрузок

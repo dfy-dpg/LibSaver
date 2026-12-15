@@ -29,8 +29,16 @@ function enableAutosave({ save, root = document, delay = 400 }) {
     clearTimeout(timer);
     timer = setTimeout(run, delay);
   };
+  const flush = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      run();
+    }
+    return queue;
+  };
 
   for (const type of ['input', 'change', 'libsaver:changed']) root.addEventListener(type, schedule);
+  if (root) root.__libsaverFlushSave = flush;
   // Окно закрыли раньше, чем истекла пауза: правка не должна пропасть
   if (typeof window !== 'undefined') {
     window.addEventListener('pagehide', () => {
@@ -39,4 +47,5 @@ function enableAutosave({ save, root = document, delay = 400 }) {
       run();
     });
   }
+  return flush;
 }

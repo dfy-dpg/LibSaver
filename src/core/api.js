@@ -76,7 +76,7 @@ async function fetchAnimeEpisodeTeamsQueue({ episodes, tabId = null, fetchEpisod
   const list = [...(episodes || [])];
   if (!list.length && !controller) return new Map();
   const gentle = list.length > ANIME_GENTLE_THRESHOLD;
-  const baseDelay = gentle ? 200 : 90;
+  const baseDelay = gentle ? 150 : 90;
   const startConcurrency = gentle ? 3 : 4;
   let activeConcurrency = startConcurrency;
   let delayMs = baseDelay;
@@ -142,7 +142,7 @@ async function fetchAnimeEpisodeTeamsQueue({ episodes, tabId = null, fetchEpisod
         const branches = await fetchEpisode(tabId, episode.id);
         backoffMs = 2500;
         consecutiveOk++;
-        if (consecutiveOk >= 12) {
+        if (consecutiveOk >= 10) {
           consecutiveOk = 0;
           delayMs = Math.max(baseDelay, Math.round(delayMs * 0.85));
           if (activeConcurrency < startConcurrency) activeConcurrency++;

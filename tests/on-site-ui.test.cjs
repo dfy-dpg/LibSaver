@@ -3920,3 +3920,29 @@ test('anime panel shows synced player selector next to format and keeps it hidde
   assert.match(functionSource('src/core/settings.js', 'resetGroupSettings'), /pdf-jpeg-quality-value/);
   assert.doesNotMatch(source('src/core/settings.js'), /enableMetadataEditor|enableCoverEditor|enableChaptersEditor/);
 });
+
+test('clicking Скачать stops background work and flushes pending autosave + setting writes immediately before snapshotting', async () => {
+  const { ctx, emit } = autosaveContext();
+  let saved = 0;
+  const flushFn = ctx.enableAutosave({ save: () => { saved++; } });
+  emit('input');
+  assert.equal(saved, 0);
+  await ctx.document.__libsaverFlushSave();
+  assert.equal(saved, 1);
+  assert.equal(typeof flushFn, 'function');
+
+  // Проверка из panel.js: остановка фоновой проверки и немедленный flush редактора до buildDownloadSnapshot
+  const events = [];
+  const page = panelPage({ me: { tabId: 7, url: 'https://v5.animelib.org/ru/anime/12--one-piece-anime' }, stored: { animeQuality: 'max' } });
+  page.ctx.loadTitleData = async () => ({ slug: '123--title', siteKey: 'animelib', siteType: 'anime', title: 'Ван-Пис', chapters: panelChapters, allChapters: panelChapters, covers: [] });
+  await page.settle();
+  page.item('Метаданные').fire('click'); // монтирует frame
+  const mountedFrame = page.element('frames').children[0];
+  mountedFrame.contentWindow = { __libsaverStopBackgroundWork: () => events.push('stopBg') };
+  mountedFrame.contentDocument = { __libsaverFlushSave: async () => { events.push('flushSave'); page.data.titleDataFlush = true; } };
+  page.ctx.buildDownloadSnapshot = async args => { events.push('snapshot:' + page.data.titleDataFlush); page.calls.snapshots.push(args); return { id: 'snap' }; };
+  page.element('download').fire('click');
+  await page.settle();
+  assert.deepEqual(events, ['stopBg', 'flushSave', 'snapshot:true']);
+  assert.match(functionSource('src/editors/chapters.js', 'saveChapters'), /priorityTimer !== null/);
+});

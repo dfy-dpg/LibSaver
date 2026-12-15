@@ -147,14 +147,19 @@ async function runTitle(item, snapshot) {
   try {
     if (snapshot.siteType === 'anime') {
       downloadControl.resume(); // пауза общая с download.js (её ждёт fetchVideo): прошлая загрузка могла кончиться на паузе
+      let markedIncremental = false;
       const result = await downloadAnime(snapshot, {
         log: (line, isError) => onDownloadEvent({ type: 'log', line, isError }),
         progress: (done, total, part) => onDownloadEvent({ type: 'progress', current: done, total, part }),
         stats: rows => onDownloadEvent({ type: 'stats', stats: rows }),
         isCanceled: () => current.canceled,
-        save: saveFile
+        save: saveFile,
+        onEpisodeDone: chapter => {
+          markedIncremental = true;
+          return markDownloaded(snapshot.slug, [chapter]);
+        }
       });
-      await markDownloaded(snapshot.slug, result?.completeChapters);
+      if (!markedIncremental) await markDownloaded(snapshot.slug, result?.completeChapters);
       return result;
     }
     const chapters = snapshotChapters(snapshot);

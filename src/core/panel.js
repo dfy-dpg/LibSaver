@@ -310,11 +310,25 @@ function startPanel() {
     watchQueue();
   }
 
+  let pendingSettingWrite = Promise.resolve();
+  const queueSettingWrite = patch => {
+    pendingSettingWrite = pendingSettingWrite.catch(() => {}).then(() => chrome.storage.local.set(patch));
+  };
+  const prepareFramesForDownload = async () => {
+    for (const frame of frames.values()) {
+      try { frame.contentWindow?.__libsaverStopBackgroundWork?.(); } catch (e) {}
+    }
+    await pendingSettingWrite;
+    await Promise.all([...frames.values()].map(frame => {
+      try { return frame.contentDocument?.__libsaverFlushSave?.(); } catch (e) { return null; }
+    }));
+  };
+
   formatSelect.addEventListener('change', () => {
-    if (info) chrome.storage.local.set({ [formatKeyFor(info.siteType)]: formatSelect.value });
+    if (info) queueSettingWrite({ [formatKeyFor(info.siteType)]: formatSelect.value });
   });
   playerSelect.addEventListener('change', () => {
-    if (info?.siteType === 'anime') chrome.storage.local.set({ animePlayer: playerSelect.value });
+    if (info?.siteType === 'anime') queueSettingWrite({ animePlayer: playerSelect.value });
   });
   downloadButton.addEventListener('click', async () => {
     if (!embedder || single || !info || busy) return;
@@ -322,6 +336,7 @@ function startPanel() {
     downloadButton.disabled = true;
     statusEl.textContent = '';
     try {
+      await prepareFramesForDownload();
       const { titleData } = await getTitleStore(['titleData'], slug);
       const result = await enqueueSelection({ slug, tabId: embedder.tabId, url: embedder.url, selectedChapterIds: selectedIds(titleData[slug]), format: formatSelect.value });
       if (result.ok) showSection('downloads');

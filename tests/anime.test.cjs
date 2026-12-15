@@ -569,3 +569,52 @@ test('saveTitleExtras refuses non-image/403 cover responses instead of saving po
   }, { log: l => dlLogs.push(l), progress: () => {}, isCanceled: () => false, save: async () => {} });
   assert.ok(dlLogs.some(l => l.includes('SHIZA') && l.includes('[AnimeLIB]')));
 });
+
+test('downloadAnime retries HTTP 429 from animeApi and records saved episodes incrementally even if canceled later', async () => {
+  let epCalls = 0;
+  let canceled = false;
+  const pageCall = async (_site, _fn, [apiPath]) => {
+    if (apiPath === '/api/constants?fields[]=videoServers') {
+      return { success: true, hasAuth: true, data: { videoServers: [{ id: 'main', url: 'https://video1.cdnlibs.org/.аs/' }] } };
+    }
+    if (apiPath === '/api/episodes/1') {
+      epCalls++;
+      if (epCalls === 1) return { success: false, status: 429, retryAfter: 1, error: 'HTTP 429', hasAuth: true };
+      return {
+        success: true, hasAuth: true,
+        data: { players: [{ player: 'Animelib', video_domain: 'main', team: { id: 7, name: 'AniLibria' }, video: { quality: [{ href: '/u/1.mp4', quality: 1080 }] } }] }
+      };
+    }
+    return {
+      success: true, hasAuth: true,
+      data: { players: [{ player: 'Animelib', video_domain: 'main', team: { id: 7, name: 'AniLibria' }, video: { quality: [{ href: '/u/2.mp4', quality: 1080 }] } }] }
+    };
+  };
+  const ctx = animeContext({
+    fetch: async () => new Response(fakeMp4(animeContext(), false)),
+    pageCall
+  });
+  const savedEpisodes = [];
+  const logs = [];
+  await assert.rejects(ctx.downloadAnime({
+    title: 'Ван-Пис',
+    stored: { animeSaveText: false, animeSavePoster: false },
+    downloadData: {
+      slug: 'op', tabId: 1, metadata: { titleRu: 'Ван-Пис' },
+      chapters: [{ id: 1, volume: '1', number: '1' }, { id: 2, volume: '1', number: '2' }],
+      selectedChapterIds: [1, 2]
+    }
+  }, {
+    log: l => logs.push(l),
+    progress: () => {},
+    isCanceled: () => canceled,
+    save: async () => {},
+    onEpisodeDone: ch => {
+      savedEpisodes.push({ ...ch });
+      canceled = true; // отмена после 1-й серии: 1-я должна уже числиться скачанной
+    }
+  }), error => error.canceled === true);
+  assert.equal(epCalls, 2);
+  assert.ok(logs.some(l => l.includes('Лимит запросов AnimeLIB (429)')));
+  assert.deepEqual(savedEpisodes, [{ volume: '1', number: '1' }]);
+});
