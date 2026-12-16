@@ -8,6 +8,34 @@ let fieldLabelsLoaded = false; // до загрузки fieldLabels из storage
 let tempFieldLabels = {}; // Изменения названий полей, ещё не записанные в storage (пишет saveMetadata)
 let originalFieldLabels = {}; // Оригинальные названия полей из storage (для отмены)
 let publisherLabel = 'Издательство'; // у аниме - «Студия»
+let replacingSettings = false; // импорт/замена настроек в другом разделе: не затираем их отложенным автосохранением
+
+function getDefaultFieldLabels() {
+  return {
+    'title-ru': 'Название (RU)',
+    'title-en': 'Название (EN)',
+    'title-original': 'Название (SRC)',
+    'title-alt': 'Название (ALT)',
+    'author': 'Автор',
+    'artist': 'Художник',
+    'year': 'Год',
+    'status': 'Статус',
+    'country': 'Тип',
+    'release-format': 'Формат',
+    'publisher': publisherLabel,
+    'age-restriction': 'Возрастной рейтинг',
+    'description': 'Описание',
+    'genres': 'Жанры',
+    'tags': 'Метки'
+  };
+}
+
+// Другой раздел применил импорт настроек: перечитываем поля, порядок и переименованные названия
+chrome.runtime.onMessage.addListener((message) => {
+  if (message?.action !== 'settingsReplaced') return;
+  replacingSettings = true;
+  location.reload();
+});
 
 // AnimeLIB: художника и «Тип» (манга, манхва...) у аниме нет, а издатель - это студия
 function applyAnimeFields() {
@@ -263,7 +291,7 @@ const METADATA_FIELD_KEYS = {
 
 // Сохранение метаданных (автосохранение, enableAutosave)
 async function saveMetadata() {
-  if (!currentSlug) return; // тайтл ещё не загружен
+  if (!currentSlug || (typeof replacingSettings !== 'undefined' && replacingSettings)) return; // тайтл ещё не загружен или выполняется перезагрузка после импорта настроек
   await updateTitleStore(['titleData'], currentSlug, stored => {
     const title = stored.titleData[currentSlug] ??= { chapters: null, metadata: {}, covers: [] };
     const metadata = { ...title.metadata };
@@ -474,23 +502,7 @@ function initFieldResetButtons() {
       };
       
       // Дефолтные названия полей
-      const defaultFieldLabels = {
-        'title-ru': 'Название (RU)',
-        'title-en': 'Название (EN)',
-        'title-original': 'Название (SRC)',
-        'title-alt': 'Название (ALT)',
-        'author': 'Автор',
-        'artist': 'Художник',
-        'year': 'Год',
-        'status': 'Статус',
-        'country': 'Тип',
-        'release-format': 'Формат',
-        'publisher': publisherLabel,
-        'age-restriction': 'Возрастной рейтинг',
-        'description': 'Описание',
-        'genres': 'Жанры',
-        'tags': 'Метки'
-      };
+      const defaultFieldLabels = getDefaultFieldLabels();
       
       const metadataKey = fieldToMetadataKey[fieldId];
       if (metadataKey !== undefined) {
@@ -633,22 +645,7 @@ function applyFieldLabels() {
 
 // Сброс всех названий полей к дефолтным
 function resetAllFieldLabels() {
-  const defaultFieldLabels = {
-    'title-ru': 'Название (RU)',
-    'title-en': 'Название (EN)',
-    'title-original': 'Название (SRC)',
-    'title-alt': 'Название (ALT)',
-    'author': 'Автор',
-    'artist': 'Художник',
-    'year': 'Год',
-    'status': 'Статус',
-    'country': 'Тип',
-    'publisher': publisherLabel,
-    'age-restriction': 'Возрастной рейтинг',
-    'description': 'Описание',
-    'genres': 'Жанры',
-    'tags': 'Метки'
-  };
+  const defaultFieldLabels = getDefaultFieldLabels();
   
   Object.keys(defaultFieldLabels).forEach(fieldId => {
     const field = document.querySelector(`.field[data-field="${fieldId}"]`);

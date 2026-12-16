@@ -129,7 +129,7 @@ function partFilename(filename, index, count, chapters) {
   const [, base, extension = ''] = String(filename).match(/^([\s\S]*?)(\.[a-z0-9]{1,5})?$/i);
   const first = chapters[0]?.number;
   const last = chapters[chapters.length - 1]?.number;
-  const span = first === last ? `${first}` : `${first}-${last}`;
+  const span = chapters.length === 1 ? `${first}` : `${first}-${last}`;
   return `${base} - ${String(index + 1).padStart(String(count).length, '0')} (${span})${extension}`;
 }
 
@@ -177,11 +177,16 @@ async function runTitle(item, snapshot) {
     try {
       for (const [index, partChapters] of parts.entries()) {
         let partSnapshot = snapshot;
-        if (partChapters) {
+        if (partChapters || current.speedMode !== undefined) {
           partSnapshot = structuredClone(snapshot); // startDownload меняет главы снимка
-          partSnapshot.downloadData.selectedChapterIds = partChapters.map(chapter => chapter.id);
-          current.progressBase = index ? chapters.indexOf(partChapters[0]) : 0;
-          onDownloadEvent({ type: 'log', line: `Часть ${index + 1} из ${parts.length}` });
+          if (partChapters) {
+            partSnapshot.downloadData.selectedChapterIds = partChapters.map(chapter => chapter.id);
+            current.progressBase = index ? chapters.indexOf(partChapters[0]) : 0;
+            onDownloadEvent({ type: 'log', line: `Часть ${index + 1} из ${parts.length}` });
+          }
+          if (current.speedMode !== undefined) {
+            partSnapshot.stored = { ...partSnapshot.stored, speedMode: current.speedMode };
+          }
         }
         const { blob, filename, completeChapters } = await startDownload(partSnapshot);
         if (current.canceled) throw canceledError();
@@ -304,7 +309,13 @@ function handleCommand(port, message) {
     case 'cancel': cancel(message.id); break;
     case 'remove': remove(message.id); break;
     case 'decision': if (message.choice === 'retry' || message.choice === 'skip') downloadControl[message.choice](); break;
-    case 'speedMode': downloadControl.setSpeedMode(!!message.on); break;
+    case 'speedMode': {
+      const on = !!message.on;
+      if (current) current.speedMode = on;
+      queue.setSpeedMode?.(on);
+      downloadControl.setSpeedMode(on);
+      break;
+    }
     case 'saveAgain': // только для элемента с canSaveAgain: blob остальных уже отпущен
       if (lastFile?.id === message.id) saveFile(lastFile.url, lastFile.filename).catch(e => console.error('[LibSaver engine]', e));
       break;

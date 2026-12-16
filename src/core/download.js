@@ -392,7 +392,7 @@ async function startDownload(snapshot) {
         // Добавляем настройки из storage
         options.settings = {
             txtImageMarker: result.txtImageMarker || 'numbered',
-            pdfFont: result.pdfFont || 'dejavu-sans',
+            pdfFont: result.pdfFont || 'merriweather',
             pdfFontSize: result.pdfFontSize || 12,
             pdfPageSize: result.pdfPageSize || 'A5',
             pdfLineSpacing: result.pdfLineSpacing !== undefined ? result.pdfLineSpacing : 2,

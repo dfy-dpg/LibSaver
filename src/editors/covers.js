@@ -431,6 +431,15 @@ function setupZoomControls() {
   }
 }
 
+chrome.storage?.onChanged?.addListener((changes, area) => {
+  if (area !== 'local' || !changes.coversZoomLevel) return;
+  const parsed = parseInt(changes.coversZoomLevel.newValue, 10) || 3;
+  const level = parsed >= 1 && parsed <= 5 ? parsed : 3;
+  applyZoomLevel(level);
+  const slider = document.getElementById('zoom-slider');
+  if (slider) slider.value = level;
+});
+
 // Прикрепление Tippy к превью для всплывающего увеличенного изображения в режиме списка
 function attachTippyPreview(preview, dataUrl) {
   if (!window.tippy || !dataUrl) return;

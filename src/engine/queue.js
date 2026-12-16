@@ -129,5 +129,18 @@ function createQueue({ run, onChange, onPersist }) {
     }
   }
 
-  return { enqueue, restore, resumePaused, cancel, remove, setStatus, items, persistedEntries };
+  // Пользователь переключил «Ускорить» в окне загрузок: обновляем снимки ожидающих и отложенных тайтлов
+  function setSpeedMode(on) {
+    let updated = false;
+    for (const record of records) {
+      if (record === inFlight || !record.snapshot || !ACTIVE_STATUSES.includes(record.item.status)) continue;
+      record.snapshot.stored ??= {};
+      if (record.snapshot.stored.speedMode === on) continue;
+      record.snapshot.stored.speedMode = on;
+      updated = true;
+    }
+    if (updated) persist();
+  }
+
+  return { enqueue, restore, resumePaused, cancel, remove, setStatus, setSpeedMode, items, persistedEntries };
 }

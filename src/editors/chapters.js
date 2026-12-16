@@ -293,6 +293,14 @@ let customTocFormat = '';
 let hideChapterName = false;
 let hideVolumeNumber = false;
 
+// Применяет настройки оглавления с возвратом к дефолтам, если ключи удалены из storage (профиль / импорт / сброс)
+function applyTocFormatSettings(values) {
+  tocFormat = values?.tocFormat || 'default';
+  customTocFormat = values?.customTocFormat || '';
+  hideChapterName = Boolean(values?.hideChapterName);
+  hideVolumeNumber = Boolean(values?.hideVolumeNumber);
+}
+
 function extractBranches() {
   branches = {};
   
@@ -383,18 +391,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   originalChapters = [];
   branches = {};
 
-  if (result.tocFormat) {
-    tocFormat = result.tocFormat;
-  }
-  if (result.customTocFormat) {
-    customTocFormat = result.customTocFormat;
-  }
-  if (result.hideChapterName !== undefined) {
-    hideChapterName = result.hideChapterName;
-  }
-  if (result.hideVolumeNumber !== undefined) {
-    hideVolumeNumber = result.hideVolumeNumber;
-  }
+  applyTocFormatSettings(result);
 
   // Применяем настройки пагинации
   // Главы всегда показываются частями: тысячи виджетов разом вешают окно
@@ -493,19 +490,19 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
     let settingsChanged = false;
     
     if (changes.tocFormat) {
-      tocFormat = changes.tocFormat.newValue;
+      tocFormat = changes.tocFormat.newValue || 'default';
       settingsChanged = true;
     }
     if (changes.customTocFormat) {
-      customTocFormat = changes.customTocFormat.newValue;
+      customTocFormat = changes.customTocFormat.newValue || '';
       settingsChanged = true;
     }
     if (changes.hideChapterName) {
-      hideChapterName = changes.hideChapterName.newValue;
+      hideChapterName = Boolean(changes.hideChapterName.newValue);
       settingsChanged = true;
     }
     if (changes.hideVolumeNumber) {
-      hideVolumeNumber = changes.hideVolumeNumber.newValue;
+      hideVolumeNumber = Boolean(changes.hideVolumeNumber.newValue);
       settingsChanged = true;
     }
     
@@ -530,10 +527,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === 'reformatChapters') {
     // Перезагружаем настройки формата
     chrome.storage.local.get(['tocFormat', 'customTocFormat', 'hideChapterName', 'hideVolumeNumber'], (result) => {
-      if (result.tocFormat) tocFormat = result.tocFormat;
-      if (result.customTocFormat) customTocFormat = result.customTocFormat;
-      if (result.hideChapterName !== undefined) hideChapterName = result.hideChapterName;
-      if (result.hideVolumeNumber !== undefined) hideVolumeNumber = result.hideVolumeNumber;
+      applyTocFormatSettings(result);
 
       // Обновляем ВСЕ главы в allChapters с новым форматом (включая не загруженные в DOM)
       const uniqueAllChapters = getUniqueChapters(allChapters);

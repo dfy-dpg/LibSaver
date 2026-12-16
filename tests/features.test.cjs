@@ -599,3 +599,256 @@ test('fetchAnimeEpisodeTeamsQueue switches to gentle pacing on > 72 episodes and
   assert.equal(rateLimitNotified, 1);
   assert.equal(loaded.size, 75);
 });
+
+test('split downloads keep toggled speedMode across parts and queued titles, and keep bounds on cross-volume matching numbers', async () => {
+  // 1. partFilename различает 1 главу vs несколько глав с одинаковыми крайними номерами
+  const fnCtx = vm.createContext({});
+  vm.runInContext(functionSource('src/engine/engine.js', 'partFilename'), fnCtx);
+  assert.equal(fnCtx.partFilename('Манга.cbz', 0, 2, [{ number: '10' }, { number: '10' }]), 'Манга - 1 (10-10).cbz');
+  assert.equal(fnCtx.partFilename('Манга.cbz', 1, 2, [{ number: '10' }]), 'Манга - 2 (10).cbz');
+
+  // 2. Переключение speedMode во время 1-й части доходит до 2-й части и следующего тайтла в очереди
+  let onConn = null;
+  let releaseFirstPart = null;
+  const seenSnapshots = [];
+  const persists = [];
+  const ctx = {
+    console, structuredClone, Date, Blob,
+    URL: { createObjectURL: () => 'blob:mock', revokeObjectURL() {} },
+    setTimeout: (fn) => { setImmediate(fn); return 1; },
+    clearTimeout() {},
+    findSiteTab: async () => 1,
+    setNoTabHandler() {},
+    setDownloadListener() {},
+    downloadControl: { pause() {}, resume() {}, retry() {}, skip() {}, setSpeedMode() {}, cancel() {} },
+    startDownload: async (snap) => {
+      seenSnapshots.push({ slug: snap.slug, chapters: snap.downloadData.selectedChapterIds, speedMode: snap.stored?.speedMode });
+      if (seenSnapshots.length === 1) await new Promise(resolve => { releaseFirstPart = resolve; });
+      return { blob: {}, filename: `${snap.slug}.epub`, completeChapters: [] };
+    },
+    chrome: {
+      downloads: { download: async () => 1 },
+      runtime: {
+        onConnect: { addListener: fn => { onConn = fn; } },
+        sendMessage: async (msg) => {
+          if (msg?.action === 'saveDownloadQueue') persists.push(JSON.parse(JSON.stringify(msg.entries)));
+          return {};
+        }
+      }
+    }
+  };
+  vm.createContext(ctx);
+  vm.runInContext(source('src/engine/queue-store.js') + source('src/engine/queue.js') + source('src/engine/engine.js'), ctx);
+  const port = { name: 'libsaver-engine', postMessage() {}, onMessage: { addListener: fn => { port.send = fn; } }, onDisconnect: { addListener() {} } };
+  onConn(port);
+  await new Promise(resolve => setTimeout(resolve, 10));
+
+  port.send({
+    cmd: 'enqueue',
+    snapshot: {
+      id: 't1', slug: 's1', siteKey: 'ranobelib', title: 'T1',
+      stored: { splitChapters: 1, speedMode: true },
+      downloadData: { selectedFormat: 'epub', chapters: [{ id: 1, number: '1' }, { id: 2, number: '2' }], selectedChapterIds: [1, 2] }
+    }
+  });
+  port.send({
+    cmd: 'enqueue',
+    snapshot: {
+      id: 't2', slug: 's2', siteKey: 'ranobelib', title: 'T2',
+      stored: { splitChapters: 0, speedMode: true },
+      downloadData: { selectedFormat: 'epub', chapters: [{ id: 3, number: '1' }], selectedChapterIds: [3] }
+    }
+  });
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(seenSnapshots.length, 1);
+
+  port.send({ cmd: 'speedMode', on: false });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  releaseFirstPart();
+  await new Promise(resolve => setTimeout(resolve, 30));
+
+  assert.deepEqual(json(seenSnapshots), [
+    { slug: 's1', chapters: [1], speedMode: true },
+    { slug: 's1', chapters: [2], speedMode: false },
+    { slug: 's2', chapters: [3], speedMode: false }
+  ]);
+  assert.equal(persists.some(entries => entries.some(e => e.id === 't2' && e.snapshot.stored.speedMode === false)), true);
+});
+
+test('TxtFormatter packs ZIP when quality is NONE but cover is downloaded, and drops ZIP when no covers exist', async () => {
+  const JSZip = require(path.join(root, 'src/libs/jszip.min.js'));
+  const ctx = vm.createContext({
+    console, Blob, JSZip,
+    DOMParser: class { parseFromString() { return { body: { textContent: 'текст', querySelectorAll: () => [] }, querySelectorAll: () => [] }; } },
+    Node: { TEXT_NODE: 3, ELEMENT_NODE: 1 },
+    window: {},
+    document: { createElement: () => ({ innerHTML: '', querySelectorAll: () => [] }) }
+  });
+  vm.runInContext(source('src/formatters/base.js') + source('src/formatters/txt.js') + '\nthis.Txt = TxtFormatter;', ctx);
+
+  const withCover = new ctx.Txt({ textOnly: false, quality: 'NONE', coverQuality: 'ORIGINAL', allCovers: ['https://img/c.jpg'] });
+  withCover.processCovers = async zip => {
+    zip.file('cover_01.jpg', new Uint8Array([1, 2, 3]));
+    return { downloaded: 1, failed: 0, total: 1 };
+  };
+  withCover.fetchChapterData = async () => ({ chapterContent: { content: '<p>Глава</p>' }, attachments: [] });
+  const zipOut = await withCover.format([{ id: 1, volume: '1', number: '1', displayTitle: 'Г1' }], { titleRu: 'Ранобэ' });
+  assert.match(zipOut.filename, /\.zip$/);
+  const loadedZip = await JSZip.loadAsync(await zipOut.blob.arrayBuffer());
+  assert.ok(loadedZip.file('cover_01.jpg'));
+  assert.ok(loadedZip.file('Ранобэ.txt'));
+
+  const noCovers = new ctx.Txt({ textOnly: false, quality: 'NONE', coverQuality: 'ORIGINAL', allCovers: [] });
+  noCovers.fetchChapterData = async () => ({ chapterContent: { content: '<p>Глава</p>' }, attachments: [] });
+  const txtOut = await noCovers.format([{ id: 1, volume: '1', number: '1', displayTitle: 'Г1' }], { titleRu: 'Ранобэ' });
+  assert.match(txtOut.filename, /\.txt$/);
+});
+
+test('chapters TOC settings reset to defaults when removed by profile or backup import', async () => {
+  const inputs = [{ dataset: { index: '0', default: 'old' }, value: 'old' }];
+  const storageListeners = [];
+  const runtimeListeners = [];
+  const storageValues = { tocFormat: 'custom', customTocFormat: 'X', hideChapterName: true, hideVolumeNumber: true };
+  const ctx = {
+    console,
+    formatChapterTitle: (v, n, name, fmt, custom, hc, hv) => `${fmt}:${custom}:${hc}:${hv}:${v}.${n}.${name}`,
+    getUniqueChapters: arr => arr,
+    titleStoreKey: (k, s) => `${k}:${s}`,
+    downloadedStoreKey: s => `downloadedChapters:${s}`,
+    newChapterIds: () => [],
+    setupThemeMessageListener() {},
+    enableAutosave() {},
+    document: {
+      getElementById: () => ({ addEventListener() {}, querySelector: () => ({}) }),
+      querySelectorAll: sel => (sel === '.chapter-input' ? inputs : []),
+      addEventListener() {}
+    },
+    chrome: {
+      storage: {
+        local: { get: (keys, cb) => cb({ ...storageValues }) },
+        onChanged: { addListener: fn => storageListeners.push(fn) }
+      },
+      runtime: { onMessage: { addListener: fn => runtimeListeners.push(fn) } }
+    }
+  };
+  const chSrc = source('src/editors/chapters.js');
+  const start = chSrc.indexOf('let tocFormat = ');
+  const end = chSrc.indexOf('\nfunction renderChaptersList');
+  vm.createContext(ctx);
+  vm.runInContext(
+    chSrc.slice(0, chSrc.indexOf('\ndocument.getElementById(\'select-new\')')) +
+    '\n' + chSrc.slice(start, chSrc.indexOf('\nfunction extractBranches')) +
+    '\n' + chSrc.slice(chSrc.indexOf('chrome.storage.onChanged.addListener('), end) +
+    "\nallChapters = [{ id: 1, volume: '1', number: '2', name: 'Имя', displayTitle: 'old' }];" +
+    "\noriginalChapters = [{ id: 1, volume: '1', number: '2', name: 'Имя' }];" +
+    "\nthis.getFirstTitle = () => allChapters[0].displayTitle;",
+    ctx
+  );
+
+  // Имитируем удаление ключей оглавления из storage (применение профиля без этих ключей)
+  delete storageValues.tocFormat;
+  delete storageValues.customTocFormat;
+  delete storageValues.hideChapterName;
+  delete storageValues.hideVolumeNumber;
+  runtimeListeners[0]({ action: 'reformatChapters' });
+  assert.equal(ctx.getFirstTitle(), 'default::false:false:1.2.Имя');
+  assert.equal(inputs[0].value, 'default::false:false:1.2.Имя');
+
+  storageListeners[0]({ tocFormat: { newValue: 'format1' } }, 'local');
+  assert.equal(inputs[0].value, 'format1::false:false:1.2.Имя');
+  storageListeners[0]({ tocFormat: {} }, 'local');
+  assert.equal(inputs[0].value, 'default::false:false:1.2.Имя');
+});
+
+test('metadata editor resets all 15 labels including release-format and reloads safely on settingsReplaced', async () => {
+  const fields = ['title-ru', 'title-en', 'title-original', 'title-alt', 'author', 'artist', 'year', 'status', 'country', 'release-format', 'publisher', 'age-restriction', 'description', 'genres', 'tags']
+    .map(id => {
+      const label = { textContent: 'Переименовано' };
+      return { id, label, querySelector: sel => (sel === 'label' ? label : null) };
+    });
+  const removed = [];
+  const runtimeListeners = [];
+  let reloads = 0;
+  let storeUpdates = 0;
+  const src = source('src/editors/metadata.js');
+  const ctx = {
+    console,
+    location: { reload: () => { reloads++; } },
+    setupThemeMessageListener() {},
+    enableAutosave() {},
+    document: {
+      addEventListener() {},
+      getElementById: id => ({ addEventListener() {}, value: 'v', style: {} }),
+      querySelector: sel => {
+        const m = sel.match(/\[data-field="([^"]+)"\]/);
+        return m ? fields.find(f => f.id === m[1]) : null;
+      },
+      querySelectorAll: () => []
+    },
+    updateTitleStore: async () => { storeUpdates++; },
+    chrome: {
+      storage: { local: { remove: keys => removed.push(keys) } },
+      runtime: { onMessage: { addListener: fn => runtimeListeners.push(fn) } }
+    }
+  };
+  vm.createContext(ctx);
+  vm.runInContext(
+    src.slice(0, src.indexOf('\n// Загрузка метаданных')) +
+    '\n' + functionSource('src/editors/metadata.js', 'saveMetadata') +
+    '\n' + functionSource('src/editors/metadata.js', 'resetAllFieldLabels'),
+    ctx
+  );
+  ctx.resetAllFieldLabels();
+  assert.equal(fields.find(f => f.id === 'release-format').label.textContent, 'Формат');
+  assert.deepEqual(json(removed), [['fieldLabels']]);
+
+  ctx.currentSlug = '1--test';
+  runtimeListeners[0]({ action: 'settingsReplaced' });
+  assert.equal(reloads, 1);
+  await ctx.saveMetadata();
+  assert.equal(storeUpdates, 0);
+});
+
+test('covers zoom updates when coversZoomLevel changes externally and PDF defaults to merriweather', () => {
+  const storageListeners = [];
+  const slider = { value: '3' };
+  const container = {
+    classes: new Set(),
+    classList: {
+      add: (...c) => c.forEach(x => container.classes.add(x)),
+      remove: (...c) => c.forEach(x => container.classes.delete(x))
+    },
+    closest: () => null,
+    querySelectorAll: () => []
+  };
+  const coversSrc = source('src/editors/covers.js');
+  const ctx = {
+    console,
+    setupThemeMessageListener() {},
+    enableAutosave() {},
+    initSortable() {},
+    ZOOM_LABELS: { 1: 'Список', 2: 'Мелкая', 3: 'Средняя', 4: 'Крупная', 5: 'Очень крупная' },
+    document: {
+      addEventListener() {},
+      getElementById: id => ({ 'covers-list': container, 'zoom-slider': slider, 'btn-add': { addEventListener() {} }, 'btn-reset': { addEventListener() {} }, 'btn-delete-all': { addEventListener() {} } }[id] || null)
+    },
+    window: { addEventListener() {} },
+    chrome: {
+      storage: {
+        local: { set() {} },
+        onChanged: { addListener: fn => storageListeners.push(fn) }
+      }
+    }
+  };
+  vm.createContext(ctx);
+  vm.runInContext(coversSrc.slice(0, coversSrc.indexOf('\n// Прикрепление Tippy')) + '\nfunction initSortable() {}', ctx);
+  storageListeners[0]({ coversZoomLevel: { newValue: 5 } }, 'local');
+  assert.equal(slider.value, 5);
+  assert.ok(container.classes.has('view-grid-2'));
+  storageListeners[0]({ coversZoomLevel: {} }, 'local');
+  assert.equal(slider.value, 3);
+  assert.ok(container.classes.has('view-grid-4'));
+
+  assert.match(source('src/core/download.js'), /pdfFont:\s*result\.pdfFont \|\| 'merriweather'/);
+  assert.match(source('src/formatters/pdf.js'), /pdfFont \|\| 'merriweather'/);
+});

@@ -128,67 +128,42 @@ class TxtFormatter extends BaseFormatter {
       }
     }
 
-    if (includeImages) {
-      // Выводим предупреждение о главах старого формата (только для ранобэ)
-      if (this.isRanobe && window.getStatisticsValue) {
-        const oldFormatChaptersList = window.getStatisticsValue('oldFormatChaptersList') || [];
-        if (oldFormatChaptersList.length > 0) {
-          addLog('ОБНАРУЖЕНЫ ГЛАВЫ СТАРОГО ФОРМАТА:', false, '#d86201');
-          oldFormatChaptersList.forEach(title => {
-            addLog(title, false, '#d86201');
-          });
-        }
+    // Выводим предупреждение о главах старого формата (только для ранобэ)
+    if (this.isRanobe && window.getStatisticsValue) {
+      const oldFormatChaptersList = window.getStatisticsValue('oldFormatChaptersList') || [];
+      if (oldFormatChaptersList.length > 0) {
+        addLog('ОБНАРУЖЕНЫ ГЛАВЫ СТАРОГО ФОРМАТА:', false, '#d86201');
+        oldFormatChaptersList.forEach(title => {
+          addLog(title, false, '#d86201');
+        });
       }
+    }
 
-      // Обновляем статистику
-      if (window.setTotalChapters) {
-        window.setTotalChapters(filteredChapters.length);
-      }
-      if (window.setTotalCovers && coversStats) {
-        window.setTotalCovers(coversStats.downloaded);
-      }
-      if (window.setTotalImages) {
-        window.setTotalImages(imagesDownloaded);
-      }
+    // В режиме без скачивания картинок считаем их по количеству меток [Картинка]
+    const imageMarkerCount = (txtContent.match(/\[Картинка/g) || []).length;
 
-      // Создаем ZIP архив с умным названием файла
-      const fileName = this.generateFileName(metadata);
+    // Обновляем статистику
+    if (window.setTotalChapters) {
+      window.setTotalChapters(filteredChapters.length);
+    }
+    if (window.setTotalCovers && coversStats) {
+      window.setTotalCovers(coversStats.downloaded);
+    }
+    if (window.setTotalImages) {
+      window.setTotalImages(includeImages ? imagesDownloaded : imageMarkerCount);
+    }
+
+    const fileName = this.generateFileName(metadata);
+    // Упаковываем в ZIP, если есть картинки глав или хотя бы одна скачанная обложка
+    if (includeImages || coversStats.downloaded > 0) {
       this.zip.file(`${fileName}.txt`, txtContent);
       const content = await this.generateZip(this.zip);
 
       return { blob: content, filename: fileName + '.zip' };
-    } else {
-      // Только текст
-      const blob = new Blob([txtContent], { type: 'text/plain; charset=utf-8' });
-      const fileName = this.generateFileName(metadata);
-
-      // Выводим предупреждение о главах старого формата (только для ранобэ)
-      if (this.isRanobe && window.getStatisticsValue) {
-        const oldFormatChaptersList = window.getStatisticsValue('oldFormatChaptersList') || [];
-        if (oldFormatChaptersList.length > 0) {
-          addLog('ОБНАРУЖЕНЫ ГЛАВЫ СТАРОГО ФОРМАТА:', false, '#d86201');
-          oldFormatChaptersList.forEach(title => {
-            addLog(title, false, '#d86201');
-          });
-        }
-      }
-
-      // В режиме Только текст считаем картинки по количеству меток [Картинка]
-      const imageMarkerCount = (txtContent.match(/\[Картинка/g) || []).length;
-
-      // Обновляем статистику
-      if (window.setTotalChapters) {
-        window.setTotalChapters(filteredChapters.length);
-      }
-      if (window.setTotalCovers && coversStats) {
-        window.setTotalCovers(coversStats.downloaded);
-      }
-      if (window.setTotalImages) {
-        window.setTotalImages(imageMarkerCount);
-      }
-
-      return { blob: blob, filename: fileName + '.txt' };
     }
+
+    const blob = new Blob([txtContent], { type: 'text/plain; charset=utf-8' });
+    return { blob: blob, filename: fileName + '.txt' };
   }
 
 

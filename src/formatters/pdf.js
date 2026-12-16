@@ -95,7 +95,7 @@ class PdfFormatter extends BaseFormatter {
     // Embed шрифт с поддержкой UTF-8
     let font, boldFont, italicFont, boldItalicFont;
     try {
-      const fontName = this.options.settings?.pdfFont || 'dejavu-sans';
+      const fontName = this.options.settings?.pdfFont || 'merriweather';
       const fontPaths = {
         'dejavu-sans': {
           regular: 'assets/fonts/DejaVuSans.ttf',
