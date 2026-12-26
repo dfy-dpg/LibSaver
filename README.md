@@ -13,6 +13,10 @@
 
 [Последний релиз](https://github.com/dfy-dpg/LibSaver/releases/latest) · [Описание настроек](SETTINGS.md) · [Сообщить о проблеме](https://github.com/dfy-dpg/LibSaver/issues/new?template=bug_report.yml)
 
+<br>
+
+[![LibSaver](screenshots/v2/dark_iframe.gif)](https://github.com/dfy-dpg/LibSaver/releases/latest)
+
 </div>
 
 > [!CAUTION]
