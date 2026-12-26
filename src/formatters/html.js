@@ -68,6 +68,11 @@ class HtmlFormatter extends BaseFormatter {
   async processCovers() {
     const metadata = this.options.metadata || {};
     const coverQuality = this.options.coverQuality || 'ORIGINAL';
+
+    if (coverQuality === 'NONE') {
+      return { downloaded: 0, failed: 0, total: 0, coverBase64: [], coverFiles: [] };
+    }
+
     const allCovers = this.options.allCovers || [metadata.cover || this.options.originalCover || ''];
 
     let downloaded = 0;
@@ -848,10 +853,10 @@ class HtmlFormatter extends BaseFormatter {
       'artist': 'Художник',
       'year': 'Год',
       'status': 'Статус',
-      'country': 'Страна',
+      'country': 'Тип',
       'release-format': 'Формат',
       'publisher': 'Издатель',
-      'age-restriction': 'Возрастное ограничение',
+      'age-restriction': 'Возрастной рейтинг',
       'genres': 'Жанры',
       'tags': 'Метки',
       'description': 'Описание'

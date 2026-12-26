@@ -596,7 +596,9 @@ class BaseFormatter {
         const ctx = canvas.getContext('2d');
         ctx.drawImage(img, 0, 0);
 
-        const jpegQuality = this.options.jpegQuality || 1.0;
+        const jpegQuality = (conversionTargetFormat === 'jpeg' && imageFormat === 'original-jpeg')
+          ? (this.options.pdfJpegQuality ?? 1.0)
+          : (this.options.jpegQuality ?? 1.0);
         let outputFormat = 'image/jpeg';
         let outputQuality = jpegQuality;
 
@@ -717,7 +719,8 @@ class BaseFormatter {
    * Подбирает MIME и качество вывода на основе исходного типа и выбранной настройки формата.
    */
   resolveOutputImageFormat(originalType, imageFormat = 'original') {
-    const jpegQuality = this.options.jpegQuality || 1.0;
+    const jpegQuality = this.options.jpegQuality ?? 1.0;
+    const pdfJpegQuality = this.options.pdfJpegQuality ?? 1.0;
     if (imageFormat === 'png') return { outputFormat: 'image/png', outputQuality: undefined };
     if (imageFormat === 'webp') return { outputFormat: 'image/webp', outputQuality: jpegQuality };
     if (imageFormat === 'original') {
@@ -726,12 +729,12 @@ class BaseFormatter {
       return { outputFormat: 'image/jpeg', outputQuality: jpegQuality };
     }
     if (imageFormat === 'original-png') {
-      if (originalType === 'image/jpeg') return { outputFormat: 'image/jpeg', outputQuality: jpegQuality };
+      if (originalType === 'image/jpeg') return { outputFormat: 'image/jpeg', outputQuality: 1.0 };
       return { outputFormat: 'image/png', outputQuality: undefined };
     }
     if (imageFormat === 'original-jpeg') {
       if (originalType === 'image/png') return { outputFormat: 'image/png', outputQuality: undefined };
-      return { outputFormat: 'image/jpeg', outputQuality: jpegQuality };
+      return { outputFormat: 'image/jpeg', outputQuality: pdfJpegQuality };
     }
     return { outputFormat: 'image/jpeg', outputQuality: jpegQuality };
   }

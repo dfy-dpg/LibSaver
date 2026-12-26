@@ -230,10 +230,10 @@ class EpubFormatter extends BaseFormatter {
       'artist': 'Художник',
       'year': 'Год',
       'status': 'Статус',
-      'country': 'Страна',
+      'country': 'Тип',
       'release-format': 'Формат',
       'publisher': 'Издатель',
-      'age-restriction': 'Возрастное ограничение',
+      'age-restriction': 'Возрастной рейтинг',
       'genres': 'Жанры',
       'tags': 'Метки',
       'description': 'Описание'

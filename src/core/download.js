@@ -658,7 +658,7 @@ function updateStatisticsDisplay() {
             // Фактическая скорость и лимит
             requestsPerMinute: Math.max(0, requestsInLastMinute),
             maxRequestsPerMinute,
-            oldFormatChapters: isManga ? '-' : window.getStatisticsValue('oldFormatChaptersCount'),
+            oldFormatChapters: isManga ? undefined : window.getStatisticsValue('oldFormatChaptersCount'),
             totalChapters: window.getStatisticsValue('totalChapters'),
             totalCovers: window.getStatisticsValue('totalCovers'),
             totalImages: window.getStatisticsValue('totalImages')

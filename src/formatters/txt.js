@@ -442,7 +442,13 @@ class TxtFormatter extends BaseFormatter {
             imagesFolder.file(imgFileName, blob);
             
             if (context.onImageDownloaded) context.onImageDownloaded();
-            return `[Картинка ${imageNumber}]${caption ? ` - ${caption}` : ''}\n`;
+            const markerStyle = this.options.txtImageMarker || 'numbered';
+            if (markerStyle === 'numbered') {
+              return `[Картинка ${imageNumber}]${caption ? ` - ${caption}` : ''}\n`;
+            } else if (markerStyle === 'simple') {
+              return `[Картинка]${caption ? ` - ${caption}` : ''}\n`;
+            }
+            return caption ? `${caption}\n` : '\n';
           } catch (e) {
             if (this.options.addLog) {
               this.options.addLog(`Error loading UUID image ${fullUrl}: ${e.message}`, true);
@@ -622,10 +628,10 @@ class TxtFormatter extends BaseFormatter {
       'artist': 'Художник',
       'year': 'Год',
       'status': 'Статус',
-      'country': 'Страна',
+      'country': 'Тип',
       'release-format': 'Формат',
       'publisher': 'Издатель',
-      'age-restriction': 'Возрастное ограничение',
+      'age-restriction': 'Возрастной рейтинг',
       'genres': 'Жанры',
       'tags': 'Метки',
       'description': 'Описание'
