@@ -666,3 +666,24 @@ test('saveTitleExtras falls back from 404 *_orig.jpg to default URL and metadata
   assert.deepEqual(seen2, ['https://cover.cdnlibs.org/broken.jpg', 'https://cover.hentaicdn.org/working.png']);
   assert.deepEqual(saved2, ['poster.png']);
 });
+
+test('fetchVideo aborts a hanging request immediately when canceled', async () => {
+  let canceled = false;
+  let aborted = false;
+  const ctx = vm.createContext({
+    console, URL, URLSearchParams, Blob, atob, btoa, setTimeout, clearTimeout, setInterval, clearInterval, AbortController, TextEncoder,
+    window: { getStatisticsValue: () => 0 },
+    canceledError: () => Object.assign(new Error('Загрузка отменена'), { canceled: true }),
+    fetch: (_url, { signal }) => new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => {
+        aborted = true;
+        reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }));
+      });
+    })
+  });
+  vm.runInContext(source('src/core/download.js') + '\nthis.downloadControl = downloadControl;' + source('src/engine/anime.js'), ctx);
+  const stop = () => { if (canceled) throw ctx.canceledError(); };
+  setTimeout(() => { canceled = true; }, 50);
+  await assert.rejects(ctx.fetchVideo('https://cdn.example/video.mp4', () => {}, stop), err => err.canceled === true);
+  assert.equal(aborted, true);
+});

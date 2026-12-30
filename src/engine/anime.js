@@ -213,13 +213,20 @@ const pad2 = value => String(value).padStart(2, '0');
 // onPart(скачано байт, размер файла) - ход серии, stop() бросает отмену. Части - Blob: большие браузер держит на диске, а не в памяти страницы
 async function fetchVideo(url, onPart, stop) {
   const abort = new AbortController();
+  const cancelTimer = typeof setInterval === 'function' ? setInterval(() => {
+    try { stop(); } catch {
+      abort.abort();
+      clearInterval(cancelTimer);
+    }
+  }, 200) : null;
   const retry = async task => {
     for (let attempt = 1; ; attempt++) {
       try {
         return await task();
       } catch (e) {
+        if (abort.signal.aborted) stop();
         if (e.canceled || abort.signal.aborted || attempt >= VIDEO_CHUNK_TRIES) throw e;
-        await new Promise(resolve => setTimeout(resolve, 1000 * attempt));
+        await waitCancelable(1000 * attempt, stop);
       }
     }
   };
@@ -259,40 +266,48 @@ async function fetchVideo(url, onPart, stop) {
       throw e;
     }
   });
-  const probe = await retry(() => get(0, 0));
-  const total = probe.status === 206 ? Number(probe.headers.get('content-range')?.match(/\/(\d+)$/)?.[1]) : 0;
-  if (!total) {
-    // Сервер без Range прислал файл целиком: читаем его с теми же «Паузой», отменой и ходом
-    const size = Number(probe.headers.get('content-length')) || 0;
-    let got = 0;
+  let doneBytes = 0;
+  let total = 0;
+  try {
+    const probe = await retry(() => get(0, 0));
+    total = probe.status === 206 ? Number(probe.headers.get('content-range')?.match(/\/(\d+)$/)?.[1]) : 0;
+    if (!total) {
+      // Сервер без Range прислал файл целиком: читаем его с теми же «Паузой», отменой и ходом
+      const size = Number(probe.headers.get('content-length')) || 0;
+      let got = 0;
+      try {
+        return new Blob(await read(probe, chunk => onPart(got += chunk, size)), { type: 'video/mp4' });
+      } catch (e) {
+        abort.abort();
+        throw e;
+      }
+    }
+    probe.body?.cancel();
+    const count = Math.ceil(total / VIDEO_CHUNK);
+    const parts = [];
+    let next = 0;
+    onPart(0, total);
+    const worker = async () => {
+      while (next < count) {
+        stop();
+        const index = next++;
+        const from = index * VIDEO_CHUNK;
+        parts[index] = await part(from, Math.min(from + VIDEO_CHUNK, total) - 1);
+      }
+    };
     try {
-      return new Blob(await read(probe, chunk => onPart(got += chunk, size)), { type: 'video/mp4' });
+      await Promise.all(Array.from({ length: Math.min(VIDEO_CONNECTIONS, count) }, worker));
     } catch (e) {
-      abort.abort();
+      abort.abort(); // остальные потоки не докачивают серию, которая уже не сохранится
       throw e;
     }
-  }
-  probe.body?.cancel();
-  const count = Math.ceil(total / VIDEO_CHUNK);
-  const parts = [];
-  let next = 0;
-  let doneBytes = 0;
-  onPart(0, total);
-  const worker = async () => {
-    while (next < count) {
-      stop();
-      const index = next++;
-      const from = index * VIDEO_CHUNK;
-      parts[index] = await part(from, Math.min(from + VIDEO_CHUNK, total) - 1);
-    }
-  };
-  try {
-    await Promise.all(Array.from({ length: Math.min(VIDEO_CONNECTIONS, count) }, worker));
+    return new Blob(parts, { type: 'video/mp4' });
   } catch (e) {
-    abort.abort(); // остальные потоки не докачивают серию, которая уже не сохранится
+    if (abort.signal.aborted) stop();
     throw e;
+  } finally {
+    if (cancelTimer !== null) clearInterval(cancelTimer);
   }
-  return new Blob(parts, { type: 'video/mp4' });
 }
 
 // Блоки MP4: [размер 4 байта][тип 4 байта][содержимое]
