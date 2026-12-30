@@ -860,3 +860,26 @@ test('formatChapterTitle keeps «Глава» inside chapter name when hideVolum
   assert.equal(ctx.formatChapterTitle('2', '7', 'Глава о псах', 'format2', '', false, true), 'Глава 7 - Глава о псах');
   assert.equal(ctx.formatChapterTitle('2', '7', 'Финал', 'custom', '{vol}:{vol}-{num}:{num} {name}/{name}', false, false), '2:2-7:7 Финал/Финал');
 });
+
+test('covers.js stores dataUrl in metadata.cover even when file upload also keeps file name in url', async () => {
+  let savedMeta = null;
+  const ctx = vm.createContext({
+    console,
+    setupThemeMessageListener() {},
+    enableAutosave() {},
+    document: {
+      addEventListener() {},
+      getElementById: () => ({ addEventListener() {} })
+    },
+    window: { addEventListener() {} },
+    chrome: { storage: { onChanged: { addListener() {} } } },
+    updateTitleStore: async (_kinds, _slug, fn) => {
+      const state = { titleData: { '1--test': { metadata: {} } } };
+      fn(state);
+      savedMeta = state.titleData['1--test'].metadata;
+    }
+  });
+  vm.runInContext(source('src/editors/covers.js') + "\ncurrentSlug = '1--test'; userCovers = [{ type: 'file', url: 'mycover.png', dataUrl: 'data:image/png;base64,AA' }];", ctx);
+  await ctx.saveCovers();
+  assert.equal(savedMeta.cover, 'data:image/png;base64,AA');
+});

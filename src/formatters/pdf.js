@@ -44,6 +44,7 @@ class PdfFormatter extends BaseFormatter {
     canvas.getContext('2d').drawImage(bitmap, 0, 0);
     bitmap.close();
     const converted = await new Promise(resolve => canvas.toBlob(resolve, toJpeg ? 'image/jpeg' : 'image/png', toJpeg ? (this.options.pdfJpegQuality || 1.0) : undefined));
+    if (!converted) throw new Error('Не удалось конвертировать изображение (слишком большой размер)');
     const bytes = await converted.arrayBuffer();
     return toJpeg ? pdfDoc.embedJpg(bytes) : pdfDoc.embedPng(bytes);
   }

@@ -495,7 +495,7 @@ function setupImage(img, dataUrl, preview, imgWrapper, imageInfo) {
   };
   
   if (img.complete) {
-    handleLoad();
+    if (img.naturalWidth !== 0) handleLoad();
   } else {
     img.onload = handleLoad;
   }
@@ -760,9 +760,9 @@ async function saveCovers() {
   await updateTitleStore(['titleData'], currentSlug, ({ titleData }) => {
     const title = titleData[currentSlug] ??= { chapters: null, metadata: {}, covers: [] };
     title.covers = covers;
-    // Обновляем cover в metadata для совместимости
+    // Обновляем cover в metadata для совместимости (у загруженного файла url - имя файла, картинка - в dataUrl)
     title.metadata ??= {};
-    title.metadata.cover = covers.length > 0 ? (covers[0].url || covers[0].dataUrl) : '';
+    title.metadata.cover = covers.length > 0 ? (covers[0].dataUrl || covers[0].url) : '';
     // Обновляем timestamp кэша (продлеваем срок действия на 10 минут)
     title.cacheTimestamp = Date.now();
   });

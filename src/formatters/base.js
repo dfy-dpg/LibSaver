@@ -523,6 +523,7 @@ class BaseFormatter {
         const { outputFormat, outputQuality } = this.resolveOutputImageFormat(originalType, imageFormat);
 
         const blob = await new Promise(resolve => canvas.toBlob(resolve, outputFormat, outputQuality));
+        if (!blob) throw new Error('Не удалось обработать изображение (слишком большой размер)');
         const finalSize = blob.size;
         const finalFormat = outputFormat.replace('image/', '').toUpperCase();
         const finalKB = (finalSize / 1024).toFixed(1);
@@ -611,6 +612,7 @@ class BaseFormatter {
         }
 
         const blob = await new Promise(resolve => canvas.toBlob(resolve, outputFormat, outputQuality));
+        if (!blob) throw new Error('Не удалось обработать изображение (слишком большой размер)');
         const finalSize = blob.size;
         const finalFormat = outputFormat.replace('image/', '').toUpperCase();
         const finalKB = (finalSize / 1024).toFixed(1);
@@ -908,18 +910,10 @@ class BaseFormatter {
 
       if (resizeMethod === 'ADAPTIVE') {
         const aspectRatio = largerSide / smallerSide;
-        if (aspectRatio > adaptiveRatio) {
-          if (largerSide > targetSize) {
-            const ratio = targetSize / largerSide;
-            targetWidth = Math.round(width * ratio);
-            targetHeight = Math.round(height * ratio);
-          }
-        } else {
-          if (smallerSide > targetSize) {
-            const ratio = targetSize / smallerSide;
-            targetWidth = Math.round(width * ratio);
-            targetHeight = Math.round(height * ratio);
-          }
+        if (aspectRatio < adaptiveRatio && smallerSide > targetSize) {
+          const ratio = targetSize / smallerSide;
+          targetWidth = Math.round(width * ratio);
+          targetHeight = Math.round(height * ratio);
         }
       } else if (resizeMethod === 'MIN_SIDE') {
         if (smallerSide > targetSize) {
@@ -935,17 +929,22 @@ class BaseFormatter {
         }
       }
 
-      // Всегда создаём canvas для конвертации формата (даже если размер не меняется)
+      const imageFormat = this.options.imageFormat || 'original';
+      if (targetWidth === width && targetHeight === height && (imageFormat === 'original' || imageFormat === originalType.replace('image/', ''))) {
+        return blob;
+      }
+
       const canvas = document.createElement('canvas');
       canvas.width = targetWidth;
       canvas.height = targetHeight;
       const ctx = canvas.getContext('2d');
       ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
 
-      const imageFormat = this.options.imageFormat || 'original';
       const { outputFormat, outputQuality } = this.resolveOutputImageFormat(originalType, imageFormat);
 
-      return await new Promise(resolve => canvas.toBlob(resolve, outputFormat, outputQuality));
+      const resultBlob = await new Promise(resolve => canvas.toBlob(resolve, outputFormat, outputQuality));
+      if (!resultBlob) throw new Error('Не удалось обработать изображение (слишком большой размер)');
+      return resultBlob;
     } finally {
       URL.revokeObjectURL(objectUrl);
     }
