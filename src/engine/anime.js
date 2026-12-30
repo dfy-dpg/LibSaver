@@ -430,14 +430,23 @@ function buildAnimeInfoText(metadata) {
 
 const COVER_EXT_BY_MIME = { 'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif', 'image/avif': 'avif' };
 
+const stripOrigSuffix = url => (typeof url === 'string' && !url.startsWith('data:') ? url.replace(/_orig(\.[a-z0-9]+)(?=$|\?)/i, '$1') : '');
+
 // Описание (Описание.txt) и обложка в папку серий - каждое по своей галочке «Видео».
-// Обложку качаем через fetch -> blob:, потому что прямой chrome.downloads на CDN нередко получает 403 (poster.htm)
+// Обложку качаем через fetch -> blob:, потому что прямой chrome.downloads на CDN нередко получает 403 (poster.htm).
+// На AnimeLIB ссылки *_orig.jpg из /covers часто отдают 404, поэтому пробуем кандидатов по порядку с откатом на default и metadata.cover
 async function saveTitleExtras(snapshot, folder, hooks) {
   const data = snapshot.downloadData;
   const metadata = data.metadata || {};
   // Первая обложка из редактора; у загруженной с компьютера url - имя файла, картинка - в dataUrl (как BaseFormatter.extractCoverUrl)
   const firstCover = data.allCovers?.[0];
-  const cover = firstCover?.dataUrl || firstCover?.url || (typeof firstCover === 'string' && firstCover) || metadata.cover || '';
+  const primaryCover = firstCover?.dataUrl || firstCover?.url || (typeof firstCover === 'string' && firstCover) || '';
+  const coverCandidates = [...new Set([
+    primaryCover,
+    stripOrigSuffix(primaryCover),
+    metadata.cover || '',
+    stripOrigSuffix(metadata.cover || '')
+  ].filter(Boolean))];
   if (snapshot.stored?.animeSaveText !== false) {
     const text = URL.createObjectURL(new Blob([buildAnimeInfoText(metadata)], { type: 'text/plain;charset=utf-8' }));
     try {
@@ -448,24 +457,32 @@ async function saveTitleExtras(snapshot, folder, hooks) {
       setTimeout(() => URL.revokeObjectURL(text), 60000); // загрузчик браузера читает blob уже после download()
     }
   }
-  if (snapshot.stored?.animeSavePoster !== false && cover) {
-    let url = null;
-    try {
-      const response = await fetch(cover, cover.startsWith('data:') ? undefined : { credentials: 'omit' });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const blob = await response.blob();
-      if (blob.type && !blob.type.startsWith('image/')) {
-        throw new Error(`сервер вернул не картинку (${blob.type})`);
+  if (snapshot.stored?.animeSavePoster !== false && coverCandidates.length > 0) {
+    let lastError = null;
+    for (const cover of coverCandidates) {
+      let url = null;
+      try {
+        const response = await fetch(cover, cover.startsWith('data:') ? undefined : { credentials: 'omit' });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const blob = await response.blob();
+        if (blob.type && !blob.type.startsWith('image/')) {
+          throw new Error(`сервер вернул не картинку (${blob.type})`);
+        }
+        const typeFromUrl = cover.match(/^data:image\/(jpe?g|png|webp|gif|avif)|\.(jpe?g|png|webp|gif|avif)(?=$|\?)/i);
+        const rawExt = COVER_EXT_BY_MIME[blob.type?.toLowerCase()] || typeFromUrl?.[1] || typeFromUrl?.[2] || 'jpg';
+        const ext = rawExt.toLowerCase() === 'jpeg' ? 'jpg' : rawExt.toLowerCase();
+        url = URL.createObjectURL(blob);
+        await hooks.save(url, `poster.${ext}`, folder);
+        lastError = null;
+        break;
+      } catch (e) {
+        lastError = e;
+      } finally {
+        if (url) setTimeout(() => URL.revokeObjectURL(url), 60000);
       }
-      const typeFromUrl = cover.match(/^data:image\/(jpe?g|png|webp|gif|avif)|\.(jpe?g|png|webp|gif|avif)(?=$|\?)/i);
-      const rawExt = COVER_EXT_BY_MIME[blob.type?.toLowerCase()] || typeFromUrl?.[1] || typeFromUrl?.[2] || 'jpg';
-      const ext = rawExt.toLowerCase() === 'jpeg' ? 'jpg' : rawExt.toLowerCase();
-      url = URL.createObjectURL(blob);
-      await hooks.save(url, `poster.${ext}`, folder);
-    } catch (e) {
-      hooks.log(`Не удалось сохранить обложку: ${e.message}`, true);
-    } finally {
-      if (url) setTimeout(() => URL.revokeObjectURL(url), 60000);
+    }
+    if (lastError) {
+      hooks.log(`Не удалось сохранить обложку: ${lastError.message}`, true);
     }
   }
 }

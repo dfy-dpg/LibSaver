@@ -618,3 +618,51 @@ test('downloadAnime retries HTTP 429 from animeApi and records saved episodes in
   assert.ok(logs.some(l => l.includes('Лимит запросов AnimeLIB (429)')));
   assert.deepEqual(savedEpisodes, [{ volume: '1', number: '1' }]);
 });
+
+test('saveTitleExtras falls back from 404 *_orig.jpg to default URL and metadata.cover', async () => {
+  const seen = [];
+  const ctx = animeContext({
+    fetch: async url => {
+      seen.push(url);
+      if (url.includes('_orig.jpg')) {
+        return new Response('<html>404</html>', { status: 404, headers: { 'content-type': 'text/html' } });
+      }
+      return new Response(new Blob(['JPG'], { type: 'image/jpeg' }));
+    }
+  });
+  const saved = [];
+  const logs = [];
+  await ctx.saveTitleExtras({
+    stored: { animeSaveText: false, animeSavePoster: true },
+    downloadData: {
+      allCovers: [{ url: 'https://cover.cdnlibs.org/uploads/anime/26821/cover/abc_orig.jpg', type: 'url' }],
+      metadata: { cover: 'https://cover.hentaicdn.org/uploads/anime/26821/cover/abc.jpg' }
+    }
+  }, 'Табакошка', { save: async (_u, n) => saved.push(n), log: (l, e) => logs.push([l, !!e]) });
+  assert.deepEqual(seen, [
+    'https://cover.cdnlibs.org/uploads/anime/26821/cover/abc_orig.jpg',
+    'https://cover.cdnlibs.org/uploads/anime/26821/cover/abc.jpg'
+  ]);
+  assert.deepEqual(saved, ['poster.jpg']);
+  assert.deepEqual(logs, []);
+
+  // Если первая обложка из /covers полностью недоступна, берётся metadata.cover
+  const seen2 = [];
+  const ctx2 = animeContext({
+    fetch: async url => {
+      seen2.push(url);
+      if (url.includes('broken')) return new Response('nope', { status: 404 });
+      return new Response(new Blob(['PNG'], { type: 'image/png' }));
+    }
+  });
+  const saved2 = [];
+  await ctx2.saveTitleExtras({
+    stored: { animeSaveText: false, animeSavePoster: true },
+    downloadData: {
+      allCovers: [{ url: 'https://cover.cdnlibs.org/broken.jpg', type: 'url' }],
+      metadata: { cover: 'https://cover.hentaicdn.org/working.png' }
+    }
+  }, 'Табакошка', { save: async (_u, n) => saved2.push(n), log: () => {} });
+  assert.deepEqual(seen2, ['https://cover.cdnlibs.org/broken.jpg', 'https://cover.hentaicdn.org/working.png']);
+  assert.deepEqual(saved2, ['poster.png']);
+});

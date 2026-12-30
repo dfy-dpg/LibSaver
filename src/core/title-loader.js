@@ -305,7 +305,7 @@ async function loadTitleData({ tabId, url, force = false, onProgress }) {
       titleData[slug].cacheTimestamp = Date.now();
     });
   } else {
-    covers = [originalCover];
+    covers = originalCover ? [originalCover] : [];
   }
 
   return {

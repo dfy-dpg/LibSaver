@@ -331,12 +331,12 @@ async function loadCovers(tabId, slug) {
           if (typeof cover.cover === 'string') {
             url = cover.cover;
           } else if (typeof cover.cover === 'object' && cover.cover !== null) {
-            url = cover.cover?.orig || cover.cover?.default;
+            url = cover.cover?.orig || cover.cover?.default || cover.cover?.md;
           } else {
             url = null;
           }
           return url;
-        }).filter(url => url !== null);
+        }).filter(url => typeof url === 'string' && url.length > 0);
         
         return { success: true, covers: allCovers };
       }
