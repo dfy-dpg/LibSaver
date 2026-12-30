@@ -571,9 +571,12 @@ class BaseFormatter {
       }
 
       // ORIGINAL: возвращаем оригинальный blob без изменений
-      // Но если нужно изменить формат даже без изменения размера
+      // Но если нужно изменить формат или пересжать JPEG/WebP с качеством < 1.0 даже без изменения размера
       let needsConversion = false;
       let conversionTargetFormat = null;
+      const configuredQuality = this.options.jpegQuality ?? 1.0;
+      const sameLossyNeedsReencode = (imageFormat === 'jpeg' && originalType === 'image/jpeg' && configuredQuality < 1.0)
+        || (imageFormat === 'webp' && originalType === 'image/webp' && configuredQuality < 1.0);
 
       if (imageFormat === 'original-png') {
         // Конвертировать только если не PNG и не JPEG
@@ -583,8 +586,8 @@ class BaseFormatter {
         // Конвертировать только если не PNG и не JPEG
         needsConversion = originalType !== 'image/png' && originalType !== 'image/jpeg';
         conversionTargetFormat = 'jpeg';
-      } else if (imageFormat !== 'original' && imageFormat !== originalType.replace('image/', '')) {
-        // Обычная конвертация
+      } else if (imageFormat !== 'original' && (imageFormat !== originalType.replace('image/', '') || sameLossyNeedsReencode)) {
+        // Обычная конвертация или пересжатие JPEG/WebP с качеством < 1.0
         needsConversion = true;
         conversionTargetFormat = imageFormat;
       }
@@ -930,7 +933,10 @@ class BaseFormatter {
       }
 
       const imageFormat = this.options.imageFormat || 'original';
-      if (targetWidth === width && targetHeight === height && (imageFormat === 'original' || imageFormat === originalType.replace('image/', ''))) {
+      const configuredQuality = this.options.jpegQuality ?? 1.0;
+      const sameLossyNeedsReencode = (imageFormat === 'jpeg' && originalType === 'image/jpeg' && configuredQuality < 1.0)
+        || (imageFormat === 'webp' && originalType === 'image/webp' && configuredQuality < 1.0);
+      if (targetWidth === width && targetHeight === height && (imageFormat === 'original' || (imageFormat === originalType.replace('image/', '') && !sameLossyNeedsReencode))) {
         return blob;
       }
 

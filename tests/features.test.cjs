@@ -923,3 +923,41 @@ test('FB2 validates align and respects converted blob MIME; EPUB processCovers r
   const epub = new ctx.Epub({ coverQuality: 'NONE' });
   assert.deepEqual(JSON.parse(JSON.stringify(await epub.processCovers({}, {}))), { downloaded: 0, failed: 0, total: 0 });
 });
+
+test('BaseFormatter re-encodes same-format JPEG/WebP when quality < 1.0 and skips at 1.0', async () => {
+  const calls = [];
+  const ctx = vm.createContext({
+    console, URL, Blob,
+    Image: class { set src(_) { setTimeout(() => this.onload(), 0); } get width() { return 800; } get height() { return 1200; } },
+    fetch: async () => ({ blob: async () => new Blob([new Uint8Array([0xFF, 0xD8, 0xFF, 0xE0])], { type: 'image/jpeg' }) }),
+    directFetch: (_req, cb) => cb({ success: true, data: 'data:image/jpeg;base64,/9j/4A==' }),
+    document: {
+      createElement: () => ({
+        width: 0, height: 0,
+        getContext: () => ({ drawImage() {} }),
+        toBlob(cb, type, quality) { calls.push([type, quality]); cb(new Blob(['reencoded'], { type })); }
+      })
+    }
+  });
+  ctx.URL.createObjectURL = () => 'blob:x';
+  ctx.URL.revokeObjectURL = () => {};
+  vm.runInContext(source('src/formatters/base.js') + '\nthis.Base = BaseFormatter;', ctx);
+
+  // JPEG + 1.0 без уменьшения размера -> не перекодируем
+  const f1 = new ctx.Base({ imageFormat: 'jpeg', jpegQuality: 1.0 });
+  await f1.downloadAndResizeImage('https://img/a.jpg', 'ORIGINAL', 'jpeg');
+  await f1.applyImageQuality(new Blob(['jpg'], { type: 'image/jpeg' }), 'FHD');
+  assert.equal(calls.length, 0);
+
+  // JPEG + 0.6 без уменьшения размера -> перекодируем обе функции
+  const f2 = new ctx.Base({ imageFormat: 'jpeg', jpegQuality: 0.6 });
+  await f2.downloadAndResizeImage('https://img/a.jpg', 'ORIGINAL', 'jpeg');
+  await f2.applyImageQuality(new Blob(['jpg'], { type: 'image/jpeg' }), 'FHD');
+  assert.deepEqual(calls, [['image/jpeg', 0.6], ['image/jpeg', 0.6]]);
+
+  // WebP + 0.7 без уменьшения размера -> перекодируем
+  calls.length = 0;
+  const f3 = new ctx.Base({ imageFormat: 'webp', jpegQuality: 0.7 });
+  await f3.applyImageQuality(new Blob(['webp'], { type: 'image/webp' }), 'FHD');
+  assert.deepEqual(calls, [['image/webp', 0.7]]);
+});
