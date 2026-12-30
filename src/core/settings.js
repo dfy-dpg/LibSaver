@@ -1078,9 +1078,6 @@ function resetGroupSettings(group) {
         element.value = value;
       }
     }
-
-    // Обновляем видимость полей после сброса
-    updateJpegQualityFieldVisibility();
   } else if (group === 'pdf') {
     // Сброс настроек PDF
     for (const [key, value] of Object.entries(defaults)) {
@@ -1261,7 +1258,7 @@ async function checkForUpdates() {
 // Отображение размера storage
 async function updateStorageSizeDisplay() {
   const display = document.getElementById('storage-size-display');
-  // Firefox поддержал storage.local.getBytesInUse только с 144 версии (минимальная в манифесте — 128)
+  // Firefox поддержал storage.local.getBytesInUse только с 144 версии (минимальная в сборке — 140 на ПК, 142 на Android)
   if (typeof chrome.storage?.local?.getBytesInUse !== 'function') {
     if (display) {
       display.textContent = 'не поддерживается';
@@ -1295,7 +1292,7 @@ async function cleanupOldTitles() {
     const toDelete = [];
 
     for (const key of titleKeys) {
-      const slug = key.split(':')[1];
+      const slug = key.slice('titleData:'.length);
       if (!keep.includes(slug)) {
         toDelete.push(key, `originalTitleData:${slug}`);
       }

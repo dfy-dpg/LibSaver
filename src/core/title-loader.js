@@ -27,7 +27,7 @@ async function cleanupOldTitles() {
     for (const key of titleKeys) {
       const data = all[key];
       if (data && data.cacheTimestamp && data.cacheTimestamp < sevenDaysAgo) {
-        const slug = key.split(':')[1];
+        const slug = key.slice('titleData:'.length);
         toDelete.push(key, `originalTitleData:${slug}`);
         modified = true;
       }
