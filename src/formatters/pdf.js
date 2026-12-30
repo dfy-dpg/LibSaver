@@ -87,8 +87,7 @@ class PdfFormatter extends BaseFormatter {
       'B5': { width: 499, height: 709 },
       'B4': { width: 709, height: 1001 }
     };
-    const pageWidth = pageSizes[pageSize].width;
-    const pageHeight = pageSizes[pageSize].height;
+    const { width: pageWidth, height: pageHeight } = pageSizes[pageSize] || pageSizes.A5;
 
     // Поля для текстовых страниц (динамические в зависимости от размера шрифта)
     const textMargin = fontSize >= 16 ? 60 : 40;

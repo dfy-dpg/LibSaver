@@ -31,7 +31,7 @@ class CbzFormatter extends BaseFormatter {
       chaptersByVolume[volume].push(chapter);
     }
 
-    const volumes = Object.keys(chaptersByVolume).sort((a, b) => parseInt(a) - parseInt(b));
+    const volumes = Object.keys(chaptersByVolume).sort((a, b) => (parseFloat(a) || 0) - (parseFloat(b) || 0));
 
     // Вычисляем общее количество глав для прогресс-бара
     let totalChaptersCount = 0;

@@ -27,6 +27,7 @@ class TxtFormatter extends BaseFormatter {
     const addLog = this.options.addLog || (() => {});
 
     let txtContent = '';
+    let lastLoggedSize = 0;
     let imagesDownloaded = 0;
     let imagesFailed = 0;
     let globalImageCounter = 1; // Глобальный счетчик для нумерации картинок
@@ -124,7 +125,8 @@ class TxtFormatter extends BaseFormatter {
         this.options.recordChapterTime();
       }
       if (this.options.addFileSize) {
-        this.options.addFileSize(txtContent.length);
+        this.options.addFileSize(txtContent.length - lastLoggedSize);
+        lastLoggedSize = txtContent.length;
       }
     }
 
@@ -480,9 +482,6 @@ class TxtFormatter extends BaseFormatter {
 
           // Определяем маркер из настроек
           const markerStyle = this.options.txtImageMarker || 'numbered';
-          if (this.options.addLog) {
-            this.options.addLog(`[TXT] markerStyle: ${markerStyle}`, false);
-          }
           let marker = '';
           if (markerStyle === 'numbered') {
             marker = `[Картинка ${imageNumber}]${caption ? ` - ${caption}` : ''}\n`;

@@ -897,3 +897,29 @@ test('handleRateLimitError lowers speed below 60 for titles with >= 50 chapters'
   for (let i = 0; i < 10; i++) ctx.handleRateLimitError();
   assert.equal(vm.runInContext('baseSpeed', ctx), 20);
 });
+
+test('FB2 validates align and respects converted blob MIME; EPUB processCovers returns stats object for NONE', async () => {
+  const ctx = vm.createContext({
+    console, URL, Blob, TextEncoder, TextDecoder,
+    JSZip: require(path.join(root, 'src/libs/jszip.min.js')),
+    window: {}
+  });
+  vm.runInContext(
+    source('src/formatters/base.js') + '\n' +
+    source('src/formatters/fb2.js') + '\n' +
+    source('src/formatters/epub.js') + '\n' +
+    'this.Fb2 = Fb2Formatter; this.Epub = EpubFormatter;',
+    ctx
+  );
+  const fb2 = new ctx.Fb2({});
+  assert.equal(fb2.getMimeType(), 'application/x-fictionbook+xml');
+  assert.equal(fb2.resolveImageMime({ type: 'image/jpeg' }, 'https://x/pic.png'), 'image/jpeg');
+  assert.equal(fb2.resolveImageMime({ type: '' }, 'https://x/pic.png?v=1'), 'image/png');
+  const badAlign = await fb2.convertJsonToFb2Xml({ type: 'paragraph', attrs: { textAlign: 'center" onclick="x' }, content: [{ type: 'text', text: 'hi' }] });
+  assert.equal(badAlign, '<p>hi</p>');
+  const goodAlign = await fb2.convertJsonToFb2Xml({ type: 'paragraph', attrs: { textAlign: 'center' }, content: [{ type: 'text', text: 'hi' }] });
+  assert.equal(goodAlign, '<p text-align="center">hi</p>');
+
+  const epub = new ctx.Epub({ coverQuality: 'NONE' });
+  assert.deepEqual(JSON.parse(JSON.stringify(await epub.processCovers({}, {}))), { downloaded: 0, failed: 0, total: 0 });
+});

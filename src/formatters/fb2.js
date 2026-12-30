@@ -10,7 +10,16 @@ class Fb2Formatter extends BaseFormatter {
   }
 
   getMimeType() {
-    return 'application/fb2+zip';
+    return 'application/x-fictionbook+xml';
+  }
+
+  resolveImageMime(blob, url = '') {
+    if (blob?.type) return blob.type;
+    const cleanUrl = String(url).split('?')[0].toLowerCase();
+    if (cleanUrl.endsWith('.png')) return 'image/png';
+    if (cleanUrl.endsWith('.gif')) return 'image/gif';
+    if (cleanUrl.endsWith('.webp')) return 'image/webp';
+    return 'image/jpeg';
   }
 
   htmlToFb2(node) {
@@ -49,7 +58,8 @@ class Fb2Formatter extends BaseFormatter {
             flush();
             break;
           }
-          const align =node.getAttribute('text-align') || node.getAttribute('align') || node.style?.textAlign || '';
+          const rawAlign = node.getAttribute('text-align') || node.getAttribute('align') || node.style?.textAlign || '';
+          const align = /^(left|right|center|justify)$/i.test(rawAlign) ? rawAlign.toLowerCase() : '';
           const alignAttr = align ? ` text-align="${align}"` : '';
           let content = '';
           for (const child of node.childNodes) {
@@ -165,7 +175,7 @@ class Fb2Formatter extends BaseFormatter {
             const blob = await this.downloadCoverWithFallback(actualUrl, coverQuality);
             const base64 = await this.blobToBase64(blob);
             coverImageId = `cover`;
-            this.images.push({ id: coverImageId, data: base64, type: 'image/jpeg' });
+            this.images.push({ id: coverImageId, data: base64, type: blob.type || 'image/jpeg' });
             if (window.incrementTotalCovers) {
               window.incrementTotalCovers();
             }
@@ -191,6 +201,7 @@ class Fb2Formatter extends BaseFormatter {
     
     let totalImagesDownloaded = 0;
     let totalImagesFailed = 0;
+    let lastLoggedSize = fb2Content.length;
 
     for (let i = 0; i < filteredChapters.length; i++) {
       const ch = filteredChapters[i];
@@ -265,7 +276,8 @@ class Fb2Formatter extends BaseFormatter {
         this.options.recordChapterTime();
       }
       if (this.options.addFileSize) {
-        this.options.addFileSize(fb2Content.length);
+        this.options.addFileSize(fb2Content.length - lastLoggedSize);
+        lastLoggedSize = fb2Content.length;
       }
     }
 
@@ -296,7 +308,7 @@ class Fb2Formatter extends BaseFormatter {
       window.setTotalImages(totalImagesDownloaded);
     }
 
-    const blob = new Blob([fb2Content], { type: 'application/fb2+zip' });
+    const blob = new Blob([fb2Content], { type: 'application/x-fictionbook+xml' });
     const fileName = this.generateFileName(metadata) + '.fb2';
 
     return { blob: blob, filename: fileName };
@@ -479,12 +491,8 @@ class Fb2Formatter extends BaseFormatter {
             const blob = imageResult.blob;
             const base64 = await this.blobToBase64(blob);
             const imgId = `img_${this.imageCounter++}`;
-            // Определяем content-type из URL или blob
-            let contentType = blob.type || 'image/jpeg';
-            if (src.endsWith('.png')) contentType = 'image/png';
-            else if (src.endsWith('.jpg') || src.endsWith('.jpeg')) contentType = 'image/jpeg';
-            else if (src.endsWith('.gif')) contentType = 'image/gif';
-            else if (src.endsWith('.webp')) contentType = 'image/webp';
+            // Определяем content-type из blob (с учётом конвертации); URL используем только если тип пустой
+            const contentType = this.resolveImageMime(blob, src);
             this.images.push({ id: imgId, data: base64, type: contentType });
             // Используем временный span с data-атрибутом, DOMParser его распознаёт
             img.outerHTML = `<span data-fb2-image-ref="#${imgId}"></span>`;
@@ -519,7 +527,8 @@ class Fb2Formatter extends BaseFormatter {
     if (node.type === 'doc') return await this.convertJsonToFb2Xml(node.content, context);
     
     if (node.type === 'heading') {
-      const align = node.attrs?.textAlign || '';
+      const rawAlign = node.attrs?.textAlign || '';
+      const align = /^(left|right|center|justify)$/i.test(rawAlign) ? rawAlign.toLowerCase() : '';
       const alignAttr = align ? ` text-align="${align}"` : '';
       const content = await this.convertJsonToFb2Xml(node.content, context) || '';
       // Use <strong> for headings instead of <title> to avoid TOC entries
@@ -527,7 +536,8 @@ class Fb2Formatter extends BaseFormatter {
     }
     
     if (node.type === 'paragraph') {
-      const align = node.attrs?.textAlign || '';
+      const rawAlign = node.attrs?.textAlign || '';
+      const align = /^(left|right|center|justify)$/i.test(rawAlign) ? rawAlign.toLowerCase() : '';
       const alignAttr = align ? ` text-align="${align}"` : '';
       const content = await this.convertJsonToFb2Xml(node.content, context) || '';
       return `<p${alignAttr}>${content}</p>`;
@@ -579,12 +589,8 @@ class Fb2Formatter extends BaseFormatter {
                 const blob = imageResult.blob;
                 const base64 = await this.blobToBase64(blob);
                 const imgId = `img_${this.imageCounter++}`;
-                // Определяем content-type из URL или blob
-                let contentType = blob.type || 'image/jpeg';
-                if (attachmentInfo.url.endsWith('.png')) contentType = 'image/png';
-                else if (attachmentInfo.url.endsWith('.jpg') || attachmentInfo.url.endsWith('.jpeg')) contentType = 'image/jpeg';
-                else if (attachmentInfo.url.endsWith('.gif')) contentType = 'image/gif';
-                else if (attachmentInfo.url.endsWith('.webp')) contentType = 'image/webp';
+                // Определяем content-type из blob (с учётом конвертации); URL используем только если тип пустой
+                const contentType = this.resolveImageMime(blob, attachmentInfo.url);
                 this.images.push({ id: imgId, data: base64, type: contentType });
                 imagesXml += `<image l:href="#${imgId}"/>`;
                 onImageDownloaded();
@@ -608,12 +614,8 @@ class Fb2Formatter extends BaseFormatter {
               const blob = imageResult.blob;
               const base64 = await this.blobToBase64(blob);
               const imgId = `img_${this.imageCounter++}`;
-              // Определяем content-type из URL или blob
-              let contentType = blob.type || 'image/jpeg';
-              if (imgUrl.endsWith('.png')) contentType = 'image/png';
-              else if (imgUrl.endsWith('.jpg') || imgUrl.endsWith('.jpeg')) contentType = 'image/jpeg';
-              else if (imgUrl.endsWith('.gif')) contentType = 'image/gif';
-              else if (imgUrl.endsWith('.webp')) contentType = 'image/webp';
+              // Определяем content-type из blob (с учётом конвертации); URL используем только если тип пустой
+              const contentType = this.resolveImageMime(blob, imgUrl);
               this.images.push({ id: imgId, data: base64, type: contentType });
               imagesXml += `<image l:href="#${imgId}"/>`;
               onImageDownloaded();
@@ -633,7 +635,7 @@ class Fb2Formatter extends BaseFormatter {
               const blob = imageResult.blob;
               const base64 = await this.blobToBase64(blob);
               const imgId = `img_${this.imageCounter++}`;
-              this.images.push({ id: imgId, data: base64, type: 'image/jpeg' });
+              this.images.push({ id: imgId, data: base64, type: this.resolveImageMime(blob, imgUrl) });
               imagesXml += `<image l:href="#${imgId}"/>`;
               onImageDownloaded();
             } catch (e) {
@@ -666,12 +668,8 @@ class Fb2Formatter extends BaseFormatter {
             const blob = imageResult.blob;
             const base64 = await this.blobToBase64(blob);
             const imgId = `img_${this.imageCounter++}`;
-            // Определяем content-type из URL или blob
-            let contentType = blob.type || 'image/jpeg';
-            if (attachmentInfo.url.endsWith('.png')) contentType = 'image/png';
-            else if (attachmentInfo.url.endsWith('.jpg') || attachmentInfo.url.endsWith('.jpeg')) contentType = 'image/jpeg';
-            else if (attachmentInfo.url.endsWith('.gif')) contentType = 'image/gif';
-            else if (attachmentInfo.url.endsWith('.webp')) contentType = 'image/webp';
+            // Определяем content-type из blob (с учётом конвертации); URL используем только если тип пустой
+            const contentType = this.resolveImageMime(blob, attachmentInfo.url);
             this.images.push({ id: imgId, data: base64, type: contentType });
             onImageDownloaded();
             return caption ? `<p>${this.escapeXml(caption)}</p><image l:href="#${imgId}"/>` : `<image l:href="#${imgId}"/>`;
@@ -695,12 +693,8 @@ class Fb2Formatter extends BaseFormatter {
           const blob = imageResult.blob;
           const base64 = await this.blobToBase64(blob);
           const imgId = `img_${this.imageCounter++}`;
-          // Определяем content-type из URL или blob
-          let contentType = blob.type || 'image/jpeg';
-          if (imgUrl.endsWith('.png')) contentType = 'image/png';
-          else if (imgUrl.endsWith('.jpg') || imgUrl.endsWith('.jpeg')) contentType = 'image/jpeg';
-          else if (imgUrl.endsWith('.gif')) contentType = 'image/gif';
-          else if (imgUrl.endsWith('.webp')) contentType = 'image/webp';
+          // Определяем content-type из blob (с учётом конвертации); URL используем только если тип пустой
+          const contentType = this.resolveImageMime(blob, imgUrl);
           this.images.push({ id: imgId, data: base64, type: contentType });
           onImageDownloaded();
           return caption ? `<p>${this.escapeXml(caption)}</p><image l:href="#${imgId}"/>` : `<image l:href="#${imgId}"/>`;

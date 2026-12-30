@@ -108,6 +108,7 @@ class HtmlFormatter extends BaseFormatter {
       } catch (error) {
         failed++;
         console.error('Ошибка загрузки обложки ' + actualUrl + ':', error);
+        this.options.addLog?.(`Ошибка загрузки обложки ${i + 1}: ${error.message}`, true);
       }
     }
 

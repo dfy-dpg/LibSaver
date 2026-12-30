@@ -118,7 +118,7 @@ class EpubFormatter extends BaseFormatter {
     const coverQuality = this.options.coverQuality || 'ORIGINAL';
 
     if (coverQuality === 'NONE') {
-      return 0;
+      return { downloaded: 0, failed: 0, total: 0 };
     }
 
     const allCovers = this.options.allCovers ? this.options.allCovers : [metadata.cover || this.options.originalCover || ''];
