@@ -852,3 +852,11 @@ test('covers zoom updates when coversZoomLevel changes externally and PDF defaul
   assert.match(source('src/core/download.js'), /pdfFont:\s*result\.pdfFont \|\| 'merriweather'/);
   assert.match(source('src/formatters/pdf.js'), /pdfFont \|\| 'merriweather'/);
 });
+
+test('formatChapterTitle keeps «Глава» inside chapter name when hideVolumeNumber is on and replaces repeated placeholders', () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(source('src/utils/header.js'), ctx);
+  assert.equal(ctx.formatChapterTitle('1', '5', 'Глава о котах', 'default', '', false, true), 'Глава 5. Глава о котах');
+  assert.equal(ctx.formatChapterTitle('2', '7', 'Глава о псах', 'format2', '', false, true), 'Глава 7 - Глава о псах');
+  assert.equal(ctx.formatChapterTitle('2', '7', 'Финал', 'custom', '{vol}:{vol}-{num}:{num} {name}/{name}', false, false), '2:2-7:7 Финал/Финал');
+});

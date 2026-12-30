@@ -62,9 +62,9 @@ function formatChapterTitle(vol, num, name, tocFormat, customTocFormat, hideChap
         if (part.type === 'literal') {
           // Заменяем плейсхолдеры в тексте вне скобок
           let processed = part.content
-            .replace('{vol}', volStr)
-            .replace('{num}', numStr)
-            .replace('{name}', nameStr);
+            .replaceAll('{vol}', volStr)
+            .replaceAll('{num}', numStr)
+            .replaceAll('{name}', nameStr);
           processedParts.push({
             type: 'literal',
             content: processed
@@ -72,9 +72,9 @@ function formatChapterTitle(vol, num, name, tocFormat, customTocFormat, hideChap
         } else if (part.type === 'section') {
           // Заменяем плейсхолдеры внутри секции
           let processed = part.content
-            .replace('{vol}', volStr)
-            .replace('{num}', numStr)
-            .replace('{name}', nameStr);
+            .replaceAll('{vol}', volStr)
+            .replaceAll('{num}', numStr)
+            .replaceAll('{name}', nameStr);
 
           // Если секция пустая - пропускаем её
           if (!processed || processed.trim() === '') {
@@ -178,8 +178,8 @@ function formatChapterTitle(vol, num, name, tocFormat, customTocFormat, hideChap
   
   // Применяем галочки для встроенных форматов
   if (hideVolumeNumber) {
-    // Убираем всё до "Глава" включительно
-    title = title.replace(/.*Глава\s*/, 'Глава ');
+    // Убираем только префикс до первого «Глава», не задевая слово «Глава» внутри названия главы
+    title = title.replace(/^.*?Глава\s*/, 'Глава ');
   }
   
   if (hideChapterName) {
