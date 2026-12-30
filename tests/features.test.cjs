@@ -883,3 +883,17 @@ test('covers.js stores dataUrl in metadata.cover even when file upload also keep
   await ctx.saveCovers();
   assert.equal(savedMeta.cover, 'data:image/png;base64,AA');
 });
+
+test('handleRateLimitError lowers speed below 60 for titles with >= 50 chapters', () => {
+  const ctx = vm.createContext({
+    console, Date, Math,
+    window: { getSpeedMode: () => false }
+  });
+  vm.runInContext(source('src/core/download.js'), ctx);
+  assert.equal(ctx.calculateInitialSpeed(120), 60);
+  ctx.handleRateLimitError();
+  const afterFirst = vm.runInContext('baseSpeed', ctx);
+  assert.ok(afterFirst < 60 && afterFirst >= 20, `expected < 60 and >= 20, got ${afterFirst}`);
+  for (let i = 0; i < 10; i++) ctx.handleRateLimitError();
+  assert.equal(vm.runInContext('baseSpeed', ctx), 20);
+});

@@ -36,6 +36,7 @@ function setPaused(paused) {
 
 // RateLimiter для контроля скорости запросов
 let requestsInLastMinute = 0;
+let downloadGeneration = 0;
 let maxRequestsPerMinute = 0;  // Устанавливается в calculateInitialSpeed
 let requestTimestamps = [];
 let pendingQueue = [];
@@ -171,7 +172,9 @@ async function processQueue() {
         requestTimestamps.push(timestamp);
         request.resolve();
 
+        const gen = downloadGeneration;
         setTimeout(() => {
+            if (gen !== downloadGeneration) return;
             requestsInLastMinute = Math.max(0, requestsInLastMinute - 1);
             const minuteCutoff = Date.now() - MINUTE_WINDOW;
             while (requestTimestamps.length && requestTimestamps[0] < minuteCutoff) {
@@ -193,8 +196,8 @@ function handleRateLimitError() {
     const now = Date.now();
     lastErrorTime = now;
 
-    // Минимум не может быть ниже начальной скорости (60 или 75)
-    const minAllowedSpeed = 60;  // Минимум для всех тайтлов
+    // При 429/5xx разрешаем снижаться ниже начальной скорости (60), чтобы большие тайтлы тоже тормозили
+    const minAllowedSpeed = 20;
 
     const newSpeed = Math.max(
         Math.floor(baseSpeed * SPEED_DECREASE_FACTOR),
@@ -318,6 +321,7 @@ function resetDownloadState() {
     speedSamples = [];
     
     // Очищаем RateLimiter
+    downloadGeneration++;
     requestsInLastMinute = 0;
     pendingQueue = [];
     isProcessingQueue = false;
