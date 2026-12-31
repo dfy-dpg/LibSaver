@@ -28,8 +28,14 @@ jobs:
 
       - name: Pack Chromium extension zip
         run: |
-          ZIP_NAME="LibSaver-${GITHUB_REF_NAME}.zip"
-          (cd src && zip -r "../${ZIP_NAME}" . -x "_metadata/*")
+          FOLDER="LibSaver-${GITHUB_REF_NAME}"
+          ZIP_NAME="${FOLDER}.zip"
+          rm -rf "release-pack" "${ZIP_NAME}"
+          mkdir -p "release-pack/${FOLDER}"
+          cp -r src/. "release-pack/${FOLDER}/"
+          rm -rf "release-pack/${FOLDER}/_metadata"
+          (cd release-pack && zip -r "../${ZIP_NAME}" "${FOLDER}")
+          rm -rf "release-pack"
           echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
 
       - name: Publish zip to GitHub Release
@@ -41,3 +47,35 @@ jobs:
           else
             gh release create "${GITHUB_REF_NAME}" "${ZIP_NAME}" --title "${GITHUB_REF_NAME}" --generate-notes
           fi
+
+      - name: Sign and upload Firefox xpi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          if [ -z "${AMO_JWT_ISSUER}" ] || [ -z "${AMO_JWT_SECRET}" ]; then
+            echo "AMO_JWT_ISSUER or AMO_JWT_SECRET is not set — skipping Firefox signing."
+            exit 0
+          fi
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          MANIFEST_VERSION="$(node -p "require('./src/manifest.json').version")"
+          if [ "${MANIFEST_VERSION}" != "${TAG_VERSION}" ]; then
+            echo "Error: src/manifest.json version (${MANIFEST_VERSION}) does not match tag (${TAG_VERSION})."
+            exit 1
+          fi
+          rm -rf web-ext-artifacts
+          npx --yes web-ext sign \
+            --source-dir dist/firefox \
+            --artifacts-dir web-ext-artifacts \
+            --channel unlisted \
+            --api-key "${AMO_JWT_ISSUER}" \
+            --api-secret "${AMO_JWT_SECRET}"
+          XPI_SRC="$(find web-ext-artifacts -maxdepth 1 -name '*.xpi' | head -n 1)"
+          if [ -z "${XPI_SRC}" ]; then
+            echo "Error: signed .xpi file not found in web-ext-artifacts/."
+            exit 1
+          fi
+          XPI_NAME="LibSaver-${GITHUB_REF_NAME}.xpi"
+          cp "${XPI_SRC}" "${XPI_NAME}"
+          gh release upload "${GITHUB_REF_NAME}" "${XPI_NAME}" --clobber
