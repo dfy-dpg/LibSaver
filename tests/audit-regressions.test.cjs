@@ -929,7 +929,19 @@ test('metadata and cover autosaves from two windows at once both land; the metad
     await Promise.all([metadata.save(), covers.save()]);
     return data['titleData:s'];
   };
-  const title = await run(navigator);
+  const createLocks = () => {
+    const queues = new Map();
+    return {
+      locks: {
+        request(name, task) {
+          const next = (queues.get(name) || Promise.resolve()).then(task, task);
+          queues.set(name, next.catch(() => {}));
+          return next;
+        }
+      }
+    };
+  };
+  const title = await run(navigator?.locks ? navigator : createLocks());
   assert.equal(title.metadata.titleRu, 'Новое');
   assert.equal(title.covers[0].url, 'https://x/new.jpg');
   assert.equal(title.metadata.cover, 'https://x/new.jpg');
